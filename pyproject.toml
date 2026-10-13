@@ -131,11 +131,6 @@ dev = [
   "mypy>=1.13",
   "pyright>=1.1.390",
   "types-pexpect>=4.9",
-  # python-jose ships no inline types either, and `relay/security.py` runs every
-  # token through it. Without the stub `jwt.decode` returns `Any`, so the claim
-  # checks that follow — the ones standing between a token and an authenticated
-  # request — are not type-checked at all.
-  "types-python-jose>=3.3",
   # PyYAML ships no inline types, and `config/repo_config.py` parses YAML,
   # so without this stub every `yaml.safe_load` result is untyped. The
   # sibling `types-pexpect` is here for the same reason.
@@ -354,6 +349,7 @@ markers = [
   "e2e: spawns real harnesses (skipped unless OPENBURROW_E2E=1)",
   "chaos: fault-injection scenarios",
   "governance: delegation / audit / attack-surface tests",
+  "browser: drives the Next.js dashboard in a real browser (skipped without agent-browser)",
 ]
 
 [tool.coverage.run]

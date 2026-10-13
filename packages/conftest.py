@@ -17,6 +17,7 @@ one, and the failure mode of forgetting is a real harness running by accident.
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 import pytest
@@ -57,3 +58,66 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if "e2e" in item.keywords:
             item.add_marker(skip)
+
+
+_DOTENV_INJECTED: dict[str, str] = {}
+
+
+def _strip_repo_dotenv_values() -> None:
+    """Remove env vars that a dependency loaded from the repo's ``.env``.
+
+    ``litellm`` calls ``load_dotenv()`` on import (through the planner tests),
+    so the developer's ``.env`` can reappear in ``os.environ`` mid-suite even
+    after the session fixture disabled pydantic's own ``env_file`` loading.
+    Only values identical to the file's value are removed; a value a caller
+    actually supplied (``OPENBURROW_E2E=1``, a real ``OPENBURROW_TEST_DB_URL``)
+    differs and is kept.
+    """
+    import os
+
+    for key, value in _DOTENV_INJECTED.items():
+        if value is not None and os.environ.get(key) == value:
+            os.environ.pop(key, None)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_tests_from_repo_dotenv():
+    """Make tests independent of a developer's ``.env`` in the repository root.
+
+    Both layers leak when a developer copies ``.env.example`` to ``.env``:
+    pydantic loads it from the cwd for every ``Settings``, and any dependency
+    importing ``python-dotenv`` (litellm does) injects its keys into the test
+    process environment. The example policy is deny-by-default with an
+    allowlist that does not name ``python.exe``, so every mock harness spawn
+    was refused; its placeholder ``OPENBURROW_TEST_DB_URL=sqlite...`` also sent
+    the Postgres tests a SQLite URL. Values explicitly supplied by a caller do
+    not equal the file's value and are kept; test-local ``monkeypatch.setenv``
+    still wins because it runs after the per-test strip below.
+    """
+    from pathlib import Path
+
+    from openburrow.core.config.settings import Settings, clear_settings_cache
+
+    _DOTENV_INJECTED.clear()
+    dotenv_path = Path(__file__).resolve().parents[1] / ".env"
+    if dotenv_path.is_file():
+        with contextlib.suppress(Exception):
+            from dotenv import dotenv_values
+
+            for key, value in dotenv_values(dotenv_path).items():
+                if value is not None:
+                    _DOTENV_INJECTED[key] = value
+    _strip_repo_dotenv_values()
+    original = Settings.model_config.get("env_file")
+    Settings.model_config["env_file"] = ()
+    clear_settings_cache()
+    yield
+    Settings.model_config["env_file"] = original
+    clear_settings_cache()
+
+
+@pytest.fixture(autouse=True)
+def _strip_dotenv_before_each_test():
+    """Undo ``load_dotenv()`` side effects between tests, keeping callers' env."""
+    _strip_repo_dotenv_values()
+    yield

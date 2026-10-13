@@ -126,3 +126,9 @@ requirements.audit.txt
 !README.md
 # Docs pages are source: mkdocs and the link checker in CI need every one.
 !docs/**/*.md
+
+# Dashboard build bundled into the npm package at pack time (packaging/npm/scripts/bundle-web.mjs)
+packaging/npm/web/
+
+# Hallmark render shots and run log
+.hallmark/

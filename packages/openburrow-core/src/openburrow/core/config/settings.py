@@ -116,6 +116,7 @@ class Settings(BaseSettings):
     daemon_max_mem_mb: int = 1024
     daemon_shutdown_grace_s: int = 15
     daemon_multi_repo: bool = True
+    daemon_resource_interval_s: float = 5.0
     api_version: str = "v1"
 
     # ---- 3. database -------------------------------------------------------
@@ -225,6 +226,8 @@ class Settings(BaseSettings):
     adapter_parse_fallback: bool = True
     adapter_healthcheck_on_start: bool = True
     adapter_version_pin: str = ""
+    #: Item 256: optional community adapter registry manifest URL.
+    adapter_registry_url: str = ""
     adapter_crash_restart: Literal["never", "once", "backoff", "always"] = "backoff"
     adapter_max_restarts: int = 3
     adapter_output_buffer_kb: int = 1024
@@ -463,11 +466,20 @@ class Settings(BaseSettings):
     relay_token: str = Field(default="", repr=False)
     relay_org: str = ""
     relay_workspace: str = "default"
+    #: The human identity this machine's daemon speaks for in the room. Defaults
+    #: to the governance human id / repo name when empty. Agents are shown as
+    #: ``agent@person`` so two machines owned by different people never collide.
+    relay_owner: str = ""
     relay_role: Literal["admin", "member", "viewer"] = "member"
     relay_reconnect_max_s: int = 60
     relay_queue_max: int = 10_000
     relay_private_by_default: bool = True
     relay_share_brain: bool = False
+    #: Item 243: optional SSH-key auth for the relay client.
+    relay_ssh_key: str = ""
+    relay_ssh_public_key: str = ""
+    #: Item 245: ledger/delegation id to bind into the relay token claims.
+    relay_ledger_ref: str = ""
     # server-side
     #: Loopback by default, not 0.0.0.0. A relay that listens on every interface
     #: the moment it starts is reachable by anything on the network, and the
@@ -629,7 +641,24 @@ def get_settings() -> Settings:
 
 
 def clear_settings_cache() -> None:
+    """Drop cached settings *and* cached path resolutions.
+
+    Path helpers are lru_cached because an install's home does not move during a
+    process — except when OPENBURROW_GLOBAL_HOME/OPENBURROW_HOME changes between
+    tests or an embedding application. Leaving those caches alive made a repo
+    registered under a temp global home land in the real ~/.openburrow registry,
+    and made a later daemon read unrelated repos from the cached real home.
+    """
     get_settings.cache_clear()
+    from openburrow.core import paths as _paths
+
+    for helper in (
+        _paths.global_home,
+        _paths.cache_home,
+        _paths.state_home,
+        _paths.config_home,
+    ):
+        helper.cache_clear()
 
 
 __all__ = ["Settings", "clear_settings_cache", "get_settings"]

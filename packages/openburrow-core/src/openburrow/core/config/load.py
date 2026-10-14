@@ -267,6 +267,33 @@ def load_config(
     paths = BurrowPaths.for_repo(root)
     repo = load_repo_config(root, strict=resolved_settings.strict_config)
 
+    # A room membership saved by `burrow relay join` lives beside the runtime
+    # state so starting the daemon picks it up without hand-copying env vars.
+    # Process env still wins: an explicit override is how an operator debugs.
+    relay_file = paths.runtime_dir / "relay.json"
+    if relay_file.is_file():
+        import json as _json
+        import os as _os
+
+        try:
+            saved = _json.loads(relay_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        if isinstance(saved, dict):
+            updates: dict[str, object] = {}
+            if not _os.environ.get("OPENBURROW_RELAY_ENABLED"):
+                updates["relay_enabled"] = True
+            if not _os.environ.get("OPENBURROW_RELAY_URL") and saved.get("url"):
+                updates["relay_url"] = str(saved["url"])
+            if not _os.environ.get("OPENBURROW_RELAY_TOKEN") and saved.get("token"):
+                updates["relay_token"] = str(saved["token"])
+            if not _os.environ.get("OPENBURROW_RELAY_WORKSPACE") and saved.get("room"):
+                updates["relay_workspace"] = str(saved["room"])
+            if not _os.environ.get("OPENBURROW_RELAY_OWNER") and saved.get("subject"):
+                updates["relay_owner"] = str(saved["subject"])
+            if updates:
+                resolved_settings = resolved_settings.model_copy(update=updates)
+
     sources: dict[str, str] = {
         "environment": "process env"
         if not resolved_settings.model_config.get("env_file")

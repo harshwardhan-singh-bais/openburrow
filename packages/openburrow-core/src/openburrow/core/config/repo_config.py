@@ -15,7 +15,6 @@ Shape of the file::
     lanes:
       - name: alice
         harness: claude-code
-        role: implementer
         claims: ["src/api/**"]
 
     governance:
@@ -72,7 +71,7 @@ from openburrow.core.version import REPO_CONFIG_SCHEMA_VERSION
 log = get_logger(__name__)
 
 HarnessName = str
-LaneRole = Literal["implementer", "reviewer", "observer", "coordinator", "custom"]
+LaneRole = Literal["peer", "implementer", "reviewer", "observer", "coordinator", "custom"]
 RiskTier = Literal["low", "medium", "high", "critical"]
 
 
@@ -149,7 +148,7 @@ class LaneTemplate(_Base):
 
     name: str
     harness: HarnessName
-    role: LaneRole = "implementer"
+    role: LaneRole = "peer"
     #: Glob patterns this lane is expected to touch. Used for advisory locks and
     #: for the Merge Radar's first-pass heuristic before the LLM judge runs.
     claims: list[str] = Field(default_factory=list)

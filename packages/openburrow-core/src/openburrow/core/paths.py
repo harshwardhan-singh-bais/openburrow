@@ -26,9 +26,11 @@ and Windows-vs-POSIX differences a single-file concern.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -367,6 +369,61 @@ class BurrowPaths:
         return cls.for_repo(find_repo_root(start))
 
 
+def register_repo(repo_root: Path | str, *, global_dir: Path | None = None) -> Path:
+    """Record a repo in ``~/.openburrow/daemons.json`` for multi-repo daemons."""
+    root = Path(repo_root).expanduser().resolve()
+    base = global_dir or global_home()
+    base.mkdir(parents=True, exist_ok=True)
+    registry_file = base / "daemons.json"
+    entries: list[dict[str, str]] = []
+    if registry_file.exists():
+        try:
+            payload = json.loads(registry_file.read_text(encoding="utf-8"))
+            raw = payload.get("repos") if isinstance(payload, dict) else payload
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, dict) and item.get("root"):
+                        entries.append({"root": str(item["root"])})
+                    elif isinstance(item, str):
+                        entries.append({"root": item})
+        except (OSError, ValueError):
+            entries = []
+    seen = {str(Path(e["root"]).expanduser().resolve()) for e in entries}
+    if str(root) not in seen:
+        entries.append({"root": str(root)})
+    now_iso = datetime.now(UTC).isoformat()
+    payload = {
+        "schema_version": 1,
+        "updated_at": now_iso,
+        "repos": [{"root": e["root"], "updated_at": now_iso} for e in entries],
+    }
+    registry_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return registry_file
+
+
+def registered_repos(*, global_dir: Path | None = None) -> list[Path]:
+    """Repos registered for multi-repo daemon discovery, in registration order."""
+    base = global_dir or global_home()
+    registry_file = base / "daemons.json"
+    if not registry_file.exists():
+        return []
+    try:
+        payload = json.loads(registry_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = payload.get("repos") if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return []
+    out: list[Path] = []
+    for item in raw:
+        text = item.get("root") if isinstance(item, dict) else item
+        if isinstance(text, str) and text.strip():
+            path = Path(text).expanduser().resolve()
+            if path not in out:
+                out.append(path)
+    return out
+
+
 __all__ = [
     "AGENTS_MD_FILENAME",
     "CONFIG_ALIASES",
@@ -381,6 +438,8 @@ __all__ = [
     "find_repo_root_or_none",
     "global_home",
     "is_windows",
+    "register_repo",
+    "registered_repos",
     "repo_id_for",
     "state_home",
 ]

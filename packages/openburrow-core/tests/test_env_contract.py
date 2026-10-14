@@ -62,6 +62,9 @@ DIRECT_READ_ELSEWHERE = {
     "OPENBURROW_SSH_KNOWN_HOSTS",
     "OPENBURROW_RELAY_ALLOWED_ORIGINS",
     "OPENBURROW_WEB_RELAY_URL",
+    # Read by the web dashboard's access guard (apps/web/src/proxy.ts), not by
+    # Python; documented here because compose.prod.yml requires it.
+    "OPENBURROW_WEB_TOKEN",
 }
 
 

@@ -76,7 +76,7 @@ class LaneRow(_Timestamped, table=True):
     session_id: str = Field(index=True, max_length=64)
     name: str = Field(index=True, max_length=200)
     harness: str = Field(index=True, max_length=64)
-    role: str = Field(default="implementer", max_length=32)
+    role: str = Field(default="peer", max_length=32)
     status: str = Field(default="starting", index=True, max_length=32)
 
     pid: int | None = Field(default=None)
@@ -215,6 +215,7 @@ class MessageRow(_Timestamped, table=True):
     session_id: str = Field(index=True, max_length=64)
     thread_id: str = Field(default="", index=True, max_length=64)
     task_id: str = Field(default="", index=True, max_length=64)
+    scope: str = Field(default="session", max_length=16)
 
     sender_lane: str = Field(default="", index=True, max_length=64)
     sender_harness: str = Field(default="", max_length=64)

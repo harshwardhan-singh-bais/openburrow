@@ -15,7 +15,7 @@ you are unsure where a feature should get its data, the answer is usually here.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 from sqlalchemy import delete, func, select, update
@@ -114,8 +114,38 @@ def _to_row_data(model: Any) -> dict[str, Any]:
     added, instead of failing again in a different place.
     """
     declared = type(model).model_fields
-    data = {key: value for key, value in model.model_dump(mode="python").items() if key in declared}
+    # Read declared fields directly (not model_dump) so nested models stay
+    # objects and their computed fields are not swept into JSON columns.
+    data = {key: getattr(model, key) for key in declared if hasattr(model, key)}
     data.pop("content_hash", None)
+
+    def _jsonable(value: Any) -> Any:
+        """Nested domain models hold datetimes/enums; JSON columns need strings."""
+        from datetime import datetime
+        from enum import Enum
+
+        from pydantic import BaseModel
+
+        if isinstance(value, BaseModel):
+            return {name: _jsonable(getattr(value, name)) for name in type(value).model_fields}
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, Enum):
+            return value.value
+        if isinstance(value, dict):
+            return {str(k): _jsonable(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_jsonable(item) for item in value]
+        return value
+
+    from datetime import date, datetime
+
+    for key, value in list(data.items()):
+        # Top-level datetime columns must stay datetime objects (SQLite's
+        # DateTime binder rejects strings); only nested JSON gets ISO strings.
+        if isinstance(value, (datetime, date)):
+            continue
+        data[key] = _jsonable(value)
     metadata = data.pop("metadata", None)
     if metadata is not None:
         data["metadata_json"] = metadata
@@ -852,8 +882,20 @@ def _event_to_dict(row: BusEventRow) -> dict[str, Any]:
         "payload": row.payload,
         "correlation_id": row.correlation_id,
         "content_hash": row.content_hash,
-        "at": row.created_at.isoformat() if row.created_at else None,
+        "at": _utc_iso(row.created_at),
+        # The dashboard's BusEvent type reads `created_at`; Python readers use
+        # `at`. Both, rather than renaming one and breaking the other side.
+        "created_at": _utc_iso(row.created_at),
     }
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    """ISO time with its zone. SQLite hands back naive datetimes (stored as UTC);
+    without an offset a browser parses them as *local* time, so every "5m ago"
+    was off by the viewer's UTC offset."""
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=UTC)).isoformat()
 
 
 def _audit_to_dict(row: AuditRow) -> dict[str, Any]:

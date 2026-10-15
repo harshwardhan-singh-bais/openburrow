@@ -104,6 +104,16 @@ class Database:
         """Create any missing tables. Safe to call on every daemon start."""
         async with self.engine.begin() as connection:
             await connection.run_sync(SQLModel.metadata.create_all)
+            # Additive migration for columns added after schema v1 shipped.
+            # SQLite has no ``ADD COLUMN IF NOT EXISTS``; introspect first so
+            # this is idempotent and safe on every start.
+            if self.url.startswith("sqlite"):
+                result = await connection.execute(text("PRAGMA table_info(messages)"))
+                columns = {str(row[1]) for row in result.fetchall()}
+                if columns and "scope" not in columns:
+                    await connection.execute(
+                        text("ALTER TABLE messages ADD COLUMN scope VARCHAR(16) DEFAULT 'session'")
+                    )
         await self._stamp_schema_version()
 
     async def _stamp_schema_version(self) -> None:

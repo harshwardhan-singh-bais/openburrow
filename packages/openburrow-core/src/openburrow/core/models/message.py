@@ -14,7 +14,7 @@ two agents looping forever is worse than a human being asked a question.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import Field, computed_field, field_validator
 
@@ -46,6 +46,8 @@ class BusMessage(BurrowModel):
     session_id: str = ""
     thread_id: str = ""
     task_id: str = ""
+    #: Bus-thread scoping (item 86): session-local or visible across sessions.
+    scope: Literal["session", "global"] = "session"
 
     # --- addressing --------------------------------------------------------
     sender_lane: str = ""

@@ -31,7 +31,7 @@ class Lane(BurrowModel):
     session_id: str = ""
     name: str = ""
     harness: str = ""
-    role: LaneRole = LaneRole.IMPLEMENTER
+    role: LaneRole = LaneRole.PEER
     status: LaneStatus = LaneStatus.STARTING
 
     # --- process identity --------------------------------------------------

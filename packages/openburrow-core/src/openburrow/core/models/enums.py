@@ -178,6 +178,9 @@ class SessionStatus(StrEnum):
 
 
 class LaneRole(StrEnum):
+    # Default: a blank agent with no assigned job. It does what humans ask in chat,
+    # including organising itself if told to; the rest are opt-in labels.
+    PEER = "peer"
     IMPLEMENTER = "implementer"
     REVIEWER = "reviewer"
     OBSERVER = "observer"

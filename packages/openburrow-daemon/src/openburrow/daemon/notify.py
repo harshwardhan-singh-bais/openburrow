@@ -50,6 +50,8 @@ _EVENT_FAMILIES: dict[str, str] = {
     "negotiation.escalated": "negotiation-unresolved",
     "negotiation.finished": "negotiation-unresolved",
     "session.closed": "session-done",
+    "radar.conflict": "negotiation-unresolved",
+    "lane.interrupt": "governance-flag",
     "governance.flag": "governance-flag",
     "governance.policy_denied": "governance-flag",
 }
@@ -91,6 +93,20 @@ def _fmt_slack(summary: str, detail: dict[str, Any]) -> dict[str, Any]:
     text = f"[OpenBurrow] {summary}"
     if session:
         text += f" (`{session}`)"
+    # Item 230: an unresolved negotiation notification must carry both sides'
+    # positions, not just "escalated" — a human cannot arbitrate a one-liner.
+    nested_raw = detail.get("payload")
+    nested: dict[str, Any] = nested_raw if isinstance(nested_raw, dict) else {}
+    positions = detail.get("openburrow:positions") or nested.get("openburrow:positions")
+    if isinstance(positions, dict) and positions:
+        lines = [text, "", "*Positions*"]
+        for lane, moves in positions.items():
+            if isinstance(moves, list):
+                rendered = moves[-1] if moves else "(no move recorded)"
+            else:
+                rendered = str(moves)
+            lines.append(f"• *{lane}*: {rendered}")
+        text = "\n".join(lines)
     return {"text": text}
 
 

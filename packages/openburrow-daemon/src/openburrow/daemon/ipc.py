@@ -4,8 +4,12 @@ Newline-delimited JSON-RPC over a Unix domain socket (POSIX) or a named pipe
 (Windows). Both are chosen over TCP for one reason: **the transport carries the
 access control**. A socket with mode ``0600`` in the repo's own runtime directory
 is reachable only by the user who owns it, with no port to scan and no firewall
-rule to get wrong. A named pipe gets the same guarantee from its default security
-descriptor, which grants the creating user and administrators and nobody else.
+rule to get wrong. A named pipe gets the equivalent from its default security
+descriptor: full control for the creating user, SYSTEM and administrators, and
+*read-only* for Everyone. Read-only is not enough to use the protocol — a client
+has to write a request to get anything back — so other users can open the pipe
+but cannot issue a command. (An earlier version of this note said "nobody
+else", which was wrong; don't build on that.)
 
 Framing is newline-delimited rather than length-prefixed because it is
 debuggable: ``nc -U .openburrow/burrow.sock`` and type. That property is worth
@@ -62,6 +66,7 @@ from openburrow.core.errors import (
 )
 from openburrow.core.logging import get_logger
 from openburrow.core.paths import BurrowPaths, is_windows
+from openburrow.core.version import CONTROL_PLANE_API_VERSION
 
 log = get_logger(__name__)
 
@@ -96,7 +101,12 @@ class IpcRequest:
         return (json.dumps(self.to_dict(), separators=(",", ":")) + "\n").encode("utf-8")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "method": self.method, "params": self.params}
+        return {
+            "id": self.id,
+            "method": self.method,
+            "params": self.params,
+            "api_version": CONTROL_PLANE_API_VERSION,
+        }
 
 
 @dataclass(slots=True)
@@ -567,6 +577,29 @@ class IpcServer:
         request_id = str(payload.get("id", ""))
         method = str(payload.get("method", ""))
         params = payload.get("params") or {}
+        # Item 69: API version negotiation. A client that declares a version
+        # this daemon does not speak is refused explicitly instead of being
+        # fed shapes it cannot parse; older clients that omit it are accepted.
+        client_version = str(payload.get("api_version") or "")
+        if client_version and client_version != CONTROL_PLANE_API_VERSION:
+            await self._write(
+                connection,
+                IpcResponse(
+                    id=request_id,
+                    error={
+                        "code": "api_version_mismatch",
+                        "message": (
+                            f"client speaks {client_version!r}, this daemon speaks "
+                            f"{CONTROL_PLANE_API_VERSION!r}"
+                        ),
+                        "context": {
+                            "client": client_version,
+                            "supported": CONTROL_PLANE_API_VERSION,
+                        },
+                    },
+                ),
+            )
+            return
 
         handler = self._handlers.get(method)
         if handler is None:

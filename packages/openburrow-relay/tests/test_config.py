@@ -95,6 +95,14 @@ class TestPostgresOnly:
         assert settings.async_db_url.startswith("postgresql+asyncpg://")
         assert settings.async_db_url.count("+asyncpg") == 1
 
+    def test_hosted_postgres_ssl_params_are_translated(self, test_secret: str) -> None:
+        # The exact shape Neon's dashboard copies; asyncpg rejects both params.
+        url = "postgresql://u:p@ep-x.neon.tech/db?sslmode=require&channel_binding=require"
+        settings = RelaySettings.from_env(
+            {"OPENBURROW_RELAY_JWT_SECRET": test_secret, "OPENBURROW_RELAY_DB_URL": url}
+        )
+        assert settings.async_db_url == "postgresql+asyncpg://u:p@ep-x.neon.tech/db?ssl=require"
+
 
 class TestNumericParsing:
     def test_bad_integer_names_the_variable(

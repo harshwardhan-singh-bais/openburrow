@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from openburrow.core.errors import ConfigError
 
@@ -84,6 +85,22 @@ class RelaySettings:
     share_brain: bool = False
     private_by_default: bool = True
 
+    # --- accounts (Clerk) -------------------------------------------------
+    #: Clerk's issuer, e.g. ``https://<app>.clerk.accounts.dev``. Empty turns
+    #: account sign-in off; invites and SSH keys still work without it.
+    clerk_issuer: str = ""
+    #: JWKS URL; defaults to ``<issuer>/.well-known/jwks.json``.
+    clerk_jwks_url: str = ""
+    #: Origins whose Clerk session tokens are accepted (the ``azp`` claim).
+    #: Empty accepts any, which is only safe when the issuer is yours alone.
+    clerk_authorized_parties: tuple[str, ...] = ()
+    #: Public origin of the website, used to build invite links.
+    web_url: str = ""
+    #: Resend API key for invite emails. Empty: invites are links you send yourself.
+    resend_api_key: str = field(default="", repr=False)
+    #: Sender, e.g. ``OpenBurrow <invites@yourdomain.com>`` (a domain verified in Resend).
+    mail_from: str = ""
+
     # --- observability ----------------------------------------------------
     log_level: str = "INFO"
     log_format: str = "json"
@@ -118,6 +135,19 @@ class RelaySettings:
             url = "postgresql://" + url[len("postgres://") :]
         if url.startswith("postgresql://"):
             url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+        # Hosted Postgres (Neon, Supabase, RDS) hands out libpq URLs with
+        # ?sslmode=require&channel_binding=require. asyncpg takes neither as a
+        # keyword and fails at connect, so translate sslmode to its `ssl` and drop
+        # channel_binding (asyncpg negotiates SCRAM itself).
+        parts = urlsplit(url)
+        if parts.query:
+            query = []
+            for key, value in parse_qsl(parts.query, keep_blank_values=True):
+                if key == "sslmode":
+                    query.append(("ssl", value))
+                elif key != "channel_binding":
+                    query.append((key, value))
+            url = urlunsplit(parts._replace(query=urlencode(query)))
         return url
 
     @property
@@ -240,6 +270,12 @@ def _from_mapping(environ: dict[str, str]) -> RelaySettings:
         )
 
     known = {
+        "CLERK_ISSUER",
+        "CLERK_JWKS_URL",
+        "CLERK_AUTHORIZED_PARTIES",
+        "WEB_URL",
+        "RESEND_API_KEY",
+        "MAIL_FROM",
         "JWT_SECRET",
         "JWT_ISSUER",
         "JWT_AUDIENCE",
@@ -328,6 +364,16 @@ def _from_mapping(environ: dict[str, str]) -> RelaySettings:
         private_by_default=get_bool("PRIVATE_BY_DEFAULT", True),
         log_level=str(get("LOG_LEVEL", "INFO")).upper(),
         log_format=str(get("LOG_FORMAT", "json")),
+        clerk_issuer=str(get("CLERK_ISSUER", "")).strip().rstrip("/"),
+        clerk_jwks_url=str(get("CLERK_JWKS_URL", "")).strip(),
+        clerk_authorized_parties=tuple(
+            p.strip().rstrip("/")
+            for p in str(get("CLERK_AUTHORIZED_PARTIES", "")).split(",")
+            if p.strip()
+        ),
+        web_url=str(get("WEB_URL", "")).strip().rstrip("/"),
+        resend_api_key=str(get("RESEND_API_KEY", "")).strip(),
+        mail_from=str(get("MAIL_FROM", "")).strip(),
         metrics_enabled=get_bool("METRICS_ENABLED", True),
         extra=extra,
     )

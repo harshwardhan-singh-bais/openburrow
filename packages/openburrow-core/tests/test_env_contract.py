@@ -62,6 +62,12 @@ DIRECT_READ_ELSEWHERE = {
     "OPENBURROW_SSH_KNOWN_HOSTS",
     "OPENBURROW_RELAY_ALLOWED_ORIGINS",
     "OPENBURROW_WEB_RELAY_URL",
+    # Read by the relay's own RelaySettings (accounts, ADR 0016), not Settings.
+    "OPENBURROW_RELAY_CLERK_ISSUER",
+    "OPENBURROW_RELAY_CLERK_AUTHORIZED_PARTIES",
+    "OPENBURROW_RELAY_WEB_URL",
+    "OPENBURROW_RELAY_RESEND_API_KEY",
+    "OPENBURROW_RELAY_MAIL_FROM",
     # Read by the web dashboard's access guard (apps/web/src/proxy.ts), not by
     # Python; documented here because compose.prod.yml requires it.
     "OPENBURROW_WEB_TOKEN",

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from openburrow.core.db.repository import BusEventLog
@@ -159,6 +160,7 @@ class EventBus:
             )
             await log.session.commit()
 
+        stamp = datetime.now(UTC).isoformat()
         event = {
             "seq": seq,
             "event_type": event_type,
@@ -172,6 +174,10 @@ class EventBus:
             "summary": summary,
             "payload": payload or {},
             "correlation_id": correlation_id,
+            # Live events carried no time at all, so every timestamp on a
+            # page fed by the stream read "—" until a full reload.
+            "at": stamp,
+            "created_at": stamp,
         }
         # Counted here rather than in `publish` because this is the one path that
         # both persists and fans out: a `publish`-only counter would miss every

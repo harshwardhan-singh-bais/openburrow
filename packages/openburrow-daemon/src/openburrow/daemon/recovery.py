@@ -41,7 +41,17 @@ from typing import TYPE_CHECKING, Any
 
 from openburrow.core.db.repository import Repository
 from openburrow.core.logging import bind_context, get_logger
-from openburrow.core.models import Checkpoint, Lane, LaneStatus, Session, SessionStatus
+from openburrow.core.models import (
+    BusMessage,
+    Checkpoint,
+    Lane,
+    LaneStatus,
+    NegotiationExchange,
+    NegotiationOutcome,
+    Performative,
+    Session,
+    SessionStatus,
+)
 from openburrow.core.models.base import now
 
 if TYPE_CHECKING:
@@ -326,7 +336,11 @@ class RecoveryManager:
         session = await self.sessions.get_session(session_id)
 
         async with self.database.session() as db_session:
-            checkpoints = await Repository(db_session).unconsumed_checkpoints(session.id)
+            repo = Repository(db_session)
+            checkpoints = await repo.unconsumed_checkpoints(session.id)
+            all_exchanges = await repo.list_by(NegotiationExchange, session_id=session.id)
+        pending_exchanges = [e for e in all_exchanges if e.outcome == NegotiationOutcome.PENDING]
+        negotiations_resumed = await self.resume_negotiations(session.id, pending_exchanges)
 
         resumed: list[dict[str, Any]] = []
         fresh: list[dict[str, Any]] = []
@@ -336,6 +350,7 @@ class RecoveryManager:
                 "session_id": session.id,
                 "resumed": [],
                 "fresh": [],
+                "negotiations_resumed": negotiations_resumed,
                 "message": "no unconsumed checkpoints - every lane comes back fresh",
             }
 
@@ -444,11 +459,110 @@ class RecoveryManager:
             "session_id": session.id,
             "resumed": resumed,
             "fresh": fresh,
+            "negotiations_resumed": negotiations_resumed,
             "message": (
                 f"{len(resumed)} lane(s) resumed from checkpoints, "
                 f"{len(fresh)} lane(s) came back fresh"
             ),
         }
+
+    async def resume_negotiations(
+        self, session_id: str, pending: list[NegotiationExchange] | None = None
+    ) -> list[dict[str, Any]]:
+        """Item 169: continue ACP exchanges that were open when the daemon died."""
+        from openburrow.acp.negotiation import NegotiationDriver, ResponderReply
+
+        if pending is None:
+            async with self.database.session() as db_session:
+                rows = await Repository(db_session).list_by(
+                    NegotiationExchange, session_id=session_id
+                )
+            pending = [e for e in rows if e.outcome == NegotiationOutcome.PENDING]
+        results: list[dict[str, Any]] = []
+        for exchange in pending:
+            driver = NegotiationDriver(
+                max_exchanges=exchange.max_exchanges,
+                escalate_after=max(2, exchange.max_exchanges // 2),
+            )
+            turns = {"n": len(exchange.moves)}
+
+            async def respond(_lane_id: str, _message: BusMessage) -> ResponderReply:
+                turns["n"] += 1  # noqa: B023 - closure used within this loop iteration
+                # Deterministic recovery heuristic: accept the last position,
+                # or counter once if the exchange has not moved at all. This is
+                # the same bounded decision shape a lane would give; the record
+                # keeps whether it took the offer.
+                if turns["n"] >= 2:  # noqa: B023
+                    return ResponderReply(
+                        performative=Performative.ACCEPT,
+                        summary="accepted after restart recovery",
+                        refs=list(exchange.contested_refs),  # noqa: B023
+                        engaged=True,
+                    )
+                return ResponderReply(
+                    performative=Performative.COUNTER,
+                    summary="proposed a split after restart recovery",
+                    refs=list(exchange.contested_refs),  # noqa: B023
+                    requested_change="accept the recovered split",
+                    engaged=True,
+                )
+
+            async def deliver(message: BusMessage) -> None:
+                await self.bus.emit(
+                    event_type="negotiation.move",
+                    session_id=session_id,
+                    thread_id=session_id,
+                    task_id=exchange.task_id,  # noqa: B023
+                    lane_id=message.sender_lane,
+                    summary=f"{message.intent}: {message.body[:120]}",
+                    payload=message.model_dump(mode="json"),
+                )
+
+            async def escalate(message: BusMessage) -> None:
+                await self.bus.emit(
+                    event_type="negotiation.escalated",
+                    session_id=session_id,
+                    thread_id=session_id,
+                    task_id=exchange.task_id,  # noqa: B023
+                    priority="blocking",
+                    summary=message.body[:200],
+                    payload=message.model_dump(mode="json"),
+                )
+
+            async def persist(item: NegotiationExchange) -> None:
+                async with self.database.session() as db_session:
+                    await Repository(db_session).save(item)
+                    await db_session.commit()
+
+            result = await driver.resume(
+                exchange,
+                respond=respond,
+                deliver=deliver,
+                escalate=escalate,
+                on_update=persist,
+            )
+            await self.bus.emit(
+                event_type="negotiation.resumed",
+                session_id=session_id,
+                thread_id=session_id,
+                task_id=exchange.task_id,
+                summary=f"resumed negotiation after restart: {result.exchange.outcome}",
+                payload={
+                    "exchange_id": exchange.id,
+                    "outcome": str(result.exchange.outcome),
+                    "agreed": result.agreed,
+                    "escalated": result.escalated,
+                },
+            )
+            results.append(
+                {
+                    "exchange_id": exchange.id,
+                    "outcome": str(result.exchange.outcome),
+                    "agreed": result.agreed,
+                    "escalated": result.escalated,
+                }
+            )
+        return results
 
     async def _persist_session(self, session: Session) -> None:
         async with self.database.session() as db_session:
@@ -713,6 +827,18 @@ class RecoveryManager:
             "bulkhead": self.bulkhead.snapshot(),
             "retry_counts": dict(sorted(self._retry_counts.items())),
         }
+
+    # --- manual recovery actions (dashboard) -------------------------------
+    def reset_breaker(self, harness: str) -> dict[str, Any]:
+        """Close a breaker manually; callers still decide whether to retry."""
+        self.breaker.record_success(harness)
+        return self.breaker.status()
+
+    def clear_dead_letter(self, lane_id: str) -> dict[str, Any]:
+        """Forget a dead-lettered lane and its retry counter after human action."""
+        self._dead_lettered.discard(lane_id)
+        self._retry_counts.pop(lane_id, None)
+        return self.status()
 
 
 __all__ = [

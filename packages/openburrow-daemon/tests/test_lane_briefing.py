@@ -453,6 +453,65 @@ class TestWhatTheBriefingCost:
         assert lane.metadata["briefing"]["characters"] == 0
 
 
+class TestTheRoomBriefing:
+    """The group-chat plan's design consequence 3, checked by its output.
+
+    A lane must be told who else is in the room, whose agent each one is, what
+    each is working on, and the rule that it asks its own human before anything
+    risky. This is the rendering ``room_context_text`` had no caller for.
+    """
+
+    def _peer(self) -> Lane:
+        peer = make_lane()
+        peer.session_id = "s-1"
+        peer.name = "bob"
+        peer.owner = "sam"
+        peer.harness = "codex"
+        peer.metadata["claims"] = ["src/api.py"]
+        return peer
+
+    async def test_a_second_lane_is_told_about_its_peers(
+        self, database: Database, tmp_path: Path
+    ) -> None:
+        from openburrow.daemon.sessions import RunningLane
+
+        bus = RecordingBus()
+        manager = make_manager(database, repo_root=tmp_path, bus=bus)
+        peer = self._peer()
+        manager._running[peer.id] = RunningLane(
+            lane=peer, adapter=cast(HarnessAdapter, StubAdapter())
+        )
+        lane = make_lane()
+        lane.owner = "riya"
+        adapter = StubAdapter()
+
+        await brief_lane(manager, lane, adapter, Session(id="s-1"))
+
+        room = [body for body in adapter.delivered if "shared room" in body]
+        assert len(room) == 1, "the lane was not told it is in a room"
+        text = room[0]
+        assert "alice@riya" in text
+        assert "bob@sam" in text and "codex" in text
+        assert "src/api.py" in text, "peers must say what they are working on"
+        assert "own human" in text.lower()
+        event = bus.only("lane.room_briefed")
+        assert event["payload"]["delivered"] is True
+        assert event["payload"]["peers"] == ["bob@sam"]
+
+    async def test_a_lane_alone_gets_no_room_briefing(
+        self, database: Database, tmp_path: Path
+    ) -> None:
+        """No peers means nothing to describe; the MCP rules still reach it."""
+        bus = RecordingBus()
+        manager = make_manager(database, repo_root=tmp_path, bus=bus)
+        adapter = StubAdapter()
+
+        await brief_lane(manager, make_lane(), adapter, Session(id="s-1"))
+
+        assert adapter.delivered == []
+        assert "lane.room_briefed" not in bus.event_types()
+
+
 # --------------------------------------------------------------------------
 # The call site
 # --------------------------------------------------------------------------

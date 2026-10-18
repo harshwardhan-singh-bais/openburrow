@@ -40,6 +40,7 @@ MEMBER_PREFIX = "mbr"
 INVITE_PREFIX = "inv"
 EVENT_PREFIX = "rev"
 DOC_PREFIX = "doc"
+USER_PREFIX = "usr"
 
 
 def new_relay_id(kind: str) -> str:
@@ -139,6 +140,40 @@ class Member(SQLModel, table=True):
             return RoomRole.VIEWER
 
 
+class User(SQLModel, table=True):
+    """A signed-in person (Clerk, via Google or GitHub).
+
+    Room membership still keys on ``Member.subject``; for an account that is
+    ``user:<id>``. Rejected: making ``Member`` point at a user row, which would
+    break every invite- and SSH-key member, who have no account and need none.
+    """
+
+    __tablename__ = "relay_users"
+    __table_args__ = (
+        UniqueConstraint("clerk_id", name="uq_relay_user_clerk"),
+        Index("ix_relay_users_email", "email"),
+    )
+
+    id: str = Field(primary_key=True, max_length=64)
+    clerk_id: str = Field(max_length=200)
+    email: str = Field(default="", max_length=320)
+    name: str = Field(default="", max_length=200)
+    avatar_url: str = Field(default="", max_length=1000)
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    last_seen_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    #: CLI tokens issued before this instant are refused (``burrow logout``).
+    tokens_valid_after: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+    @property
+    def subject(self) -> str:
+        """The identity this user holds in rooms."""
+        return f"user:{self.id}"
+
+
 class Invite(SQLModel, table=True):
     """A redeemable invitation.
 
@@ -165,6 +200,8 @@ class Invite(SQLModel, table=True):
     uses: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     revoked: bool = Field(default=False)
     label: str = Field(default="", max_length=200)
+    #: Set for an email invite: only an account with this address may accept.
+    email: str = Field(default="", max_length=320)
 
     @property
     def room_role(self) -> RoomRole:

@@ -43,6 +43,7 @@ from openburrow.core.logging import get_logger
 from openburrow.relay.config import RelaySettings
 from openburrow.relay.errors import (
     InviteInvalidError,
+    NotAMemberError,
     RoomNotFoundError,
     StorageUnavailableError,
 )
@@ -52,12 +53,14 @@ from openburrow.relay.models import (
     INVITE_PREFIX,
     MEMBER_PREFIX,
     ROOM_PREFIX,
+    USER_PREFIX,
     DocSnapshot,
     Invite,
     Member,
     RelayEvent,
     Room,
     RoomRole,
+    User,
     new_relay_id,
     role_at_least,
 )
@@ -91,6 +94,13 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "relay_invites",
     "relay_events",
     "relay_doc_snapshots",
+    "relay_users",
+)
+
+
+#: Columns added to tables that already existed in a released schema.
+_ADDED_COLUMNS: tuple[str, ...] = (
+    "ALTER TABLE relay_invites ADD COLUMN IF NOT EXISTS email VARCHAR(320) NOT NULL DEFAULT ''",
 )
 
 
@@ -210,11 +220,16 @@ class RelayStore:
             table_of(Invite),
             table_of(RelayEvent),
             table_of(DocSnapshot),
+            table_of(User),
         ]
         async with self._engine.begin() as conn:
             await conn.run_sync(
                 lambda sync_conn: SQLModel.metadata.create_all(sync_conn, tables=tables)
             )
+            # create_all never alters an existing table. Columns added after the
+            # first release go here, idempotently, until the relay needs Alembic.
+            for statement in _ADDED_COLUMNS:
+                await conn.execute(text(statement))
         log.info("relay.schema_ready", tables=[t.name for t in tables])
 
     async def healthcheck(self) -> dict[str, Any]:
@@ -476,8 +491,13 @@ class RelayStore:
         days: int = 7,
         max_uses: int = 1,
         label: str = "",
+        email: str = "",
     ) -> tuple[str, Invite]:
-        """Mint an invite. The plaintext token is returned once and never stored."""
+        """Mint an invite. The plaintext token is returned once and never stored.
+
+        ``email`` binds the invite to one address: only a signed-in account with
+        that email may accept it, so a forwarded link is useless to anyone else.
+        """
         token = new_invite_token()
         invite = Invite(
             id=new_relay_id(INVITE_PREFIX),
@@ -489,6 +509,7 @@ class RelayStore:
             expires_at=datetime.now(UTC) + timedelta(days=max(1, days)),
             max_uses=max(1, max_uses),
             label=label,
+            email=email.strip().lower(),
         )
         async with self.session() as session:
             session.add(invite)
@@ -509,6 +530,7 @@ class RelayStore:
         token: str,
         subject: str,
         display_name: str = "",
+        email: str | None = None,
     ) -> tuple[Room, Member, Invite]:
         """Exchange an invite token for membership.
 
@@ -536,6 +558,15 @@ class RelayStore:
                 max_uses=invite.max_uses,
                 expires=invite.expires_at,
             )
+            # Checked before the use is counted, so a wrong account cannot burn
+            # a single-use invite meant for someone else. ``email`` is None for
+            # token-only redemption, which an email invite does not allow.
+            if invite.email and (email or "").strip().lower() != invite.email:
+                self.metrics.auth_failures.labels(reason="invite_email_mismatch").inc()
+                raise InviteInvalidError(
+                    "this invite was sent to a different email address",
+                    hint=f"Sign in with the account for {_mask_email(invite.email)}.",
+                )
 
             room = await session.get(Room, invite.room_id)
             if room is None:
@@ -559,6 +590,87 @@ class RelayStore:
             role=invite.room_role,
         )
         return room, member, invite
+
+    # --- users and membership management -----------------------------------
+    async def upsert_user(
+        self, *, clerk_id: str, email: str = "", name: str = "", avatar_url: str = ""
+    ) -> User:
+        """The account for a Clerk user, created on first sign-in.
+
+        Profile fields follow Clerk on every sign-in: Clerk is the authority for
+        them and the relay only caches what it needs to show a member list.
+        """
+        now = datetime.now(UTC)
+        async with self.session() as session:
+            result = await session.exec(select(User).where(col(User.clerk_id) == clerk_id))
+            user = result.first()
+            if user is None:
+                user = User(id=new_relay_id(USER_PREFIX), clerk_id=clerk_id, created_at=now)
+            user.email = email.strip().lower() or user.email
+            user.name = name or user.name
+            user.avatar_url = avatar_url or user.avatar_url
+            user.last_seen_at = now
+            session.add(user)
+            await session.commit()
+            await session.refresh(user)
+            return user
+
+    async def get_user(self, user_id: str) -> User | None:
+        async with self.session() as session:
+            return await session.get(User, user_id)
+
+    async def revoke_user_tokens(self, user_id: str) -> None:
+        """Invalidate every CLI token this user holds (``burrow logout``)."""
+        async with self.session() as session:
+            user = await session.get(User, user_id)
+            if user is not None:
+                user.tokens_valid_after = datetime.now(UTC)
+                session.add(user)
+                await session.commit()
+
+    async def set_member_role(self, room_id: str, member_id: str, role: RoomRole) -> Member:
+        """Change a member's role, refusing to leave the room without an owner."""
+        async with self.session() as session:
+            member = await session.get(Member, member_id)
+            if member is None or member.room_id != room_id:
+                raise RoomNotFoundError(
+                    "no such member in this room", context={"member": member_id}
+                )
+            if member.room_role == RoomRole.OWNER and role != RoomRole.OWNER:
+                await self._refuse_last_owner(session, room_id)
+            member.role = str(role)
+            session.add(member)
+            await session.commit()
+            await session.refresh(member)
+        log.info("relay.member_role_set", room=room_id, member=member_id, role=str(role))
+        return member
+
+    async def remove_member(self, room_id: str, member_id: str) -> None:
+        """Remove a member, refusing to remove the last owner."""
+        async with self.session() as session:
+            member = await session.get(Member, member_id)
+            if member is None or member.room_id != room_id:
+                raise RoomNotFoundError(
+                    "no such member in this room", context={"member": member_id}
+                )
+            if member.room_role == RoomRole.OWNER:
+                await self._refuse_last_owner(session, room_id)
+            await session.delete(member)
+            await session.commit()
+        log.info("relay.member_removed", room=room_id, member=member_id)
+
+    async def _refuse_last_owner(self, session: AsyncSession, room_id: str) -> None:
+        result = await session.exec(
+            select(Member).where(
+                col(Member.room_id) == room_id, col(Member.role) == str(RoomRole.OWNER)
+            )
+        )
+        if len(result.all()) <= 1:
+            raise NotAMemberError(
+                "a room needs at least one owner",
+                hint="Make someone else an owner first.",
+                context={"room": room_id},
+            )
 
     async def list_invites(self, room_id: str) -> list[Invite]:
         async with self.session() as session:
@@ -894,3 +1006,9 @@ __all__ = [
     "RelayStore",
     "redact_url",
 ]
+
+
+def _mask_email(email: str) -> str:
+    """``r***@gmail.com``: enough to recognise, not enough to harvest."""
+    local, _, domain = email.partition("@")
+    return f"{local[:1]}***@{domain}" if domain else "***"

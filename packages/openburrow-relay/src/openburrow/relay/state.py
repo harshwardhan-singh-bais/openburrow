@@ -40,6 +40,8 @@ class AppState:
     #: Latest presence payloads published per room/origin_repo:
     #: ``{room_id: {origin_repo: {"payload": {...}, "updated_at": iso}}}``.
     presence: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    #: Long-lived helpers built on first use, such as the Clerk JWKS client.
+    extras: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def build(cls, settings: RelaySettings, *, metrics: RelayMetrics | None = None) -> AppState:

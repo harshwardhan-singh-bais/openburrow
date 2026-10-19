@@ -28,6 +28,7 @@ import contextlib
 import os
 import signal
 import sys
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -37,21 +38,31 @@ from openburrow.core.config.load import ResolvedConfig, load_config
 from openburrow.core.db.engine import Database, init_database
 from openburrow.core.db.repository import BusEventLog, Repository
 from openburrow.core.errors import (
+    BusError,
     ConfigError,
     DaemonAlreadyRunningError,
     SessionNotFoundError,
 )
 from openburrow.core.logging import configure_logging, get_logger
-from openburrow.core.models import A2ATask, SessionStatus, now
-from openburrow.core.paths import BurrowPaths, is_windows
+from openburrow.core.models import (
+    A2ATask,
+    BusMessage,
+    Checkpoint,
+    Performative,
+    SessionStatus,
+    now,
+)
+from openburrow.core.paths import BurrowPaths, is_windows, repo_id_for
 from openburrow.core.version import __version__
 from openburrow.daemon.bus import EventBus
 from openburrow.daemon.chaos import ChaosEngine
+from openburrow.daemon.crdt import CrdtProjector
 from openburrow.daemon.ipc import AnyHandler, IpcServer, socket_is_live
 from openburrow.daemon.notify import Notifier
 from openburrow.daemon.observability import setup_observability, shutdown_observability
 from openburrow.daemon.recovery import RecoveryManager
 from openburrow.daemon.relay_client import RelayClient
+from openburrow.daemon.resources import ResourceGovernor
 from openburrow.daemon.sessions import SessionManager
 from openburrow.radar import Radar
 
@@ -60,13 +71,60 @@ log = get_logger(__name__)
 PID_STALE_GRACE_S = 3.0
 
 
+def _dead_lane_reason(running: Any) -> str:
+    """Why a lane's harness is gone, from what the harness itself said last."""
+    from openburrow.governance import scrub_secrets
+
+    adapter = running.adapter
+    tail = getattr(adapter, "stderr_tail", None) or []
+    code = adapter.returncode
+    parts = [f"harness exited with code {code}" if code is not None else "harness is not running"]
+    if tail:
+        parts.append(scrub_secrets(tail[-1])[:300])
+    return ": ".join(parts)
+
+
+def _lane_view(lane: Any) -> dict[str, Any]:
+    """Lane JSON for the web dashboard and IPC clients (item 221).
+
+    Claims live in ``lane.metadata["claims"]`` in the model, and the worktree
+    path is ``worktree_path``; the dashboard's Lane shape reads ``claims`` and
+    ``worktree`` at the top level. Without this projection the session page
+    crashed in LaneCard on ``lane.claims.length``, which is exactly the browser
+    path item 221 exists to exercise.
+    """
+    data = lane.model_dump(mode="json")
+    data["claims"] = list(lane.metadata.get("claims") or [])
+    data["worktree"] = lane.worktree_path
+    return data
+
+
 class Daemon:
     """The long-running burrow process."""
 
-    def __init__(self, config: ResolvedConfig, *, allow_multiple_repos: bool = True) -> None:
+    def __init__(
+        self,
+        config: ResolvedConfig,
+        *,
+        allow_multiple_repos: bool = True,
+        peer: bool = False,
+    ) -> None:
         self.config = config
+        self._peer = peer
+        #: Additional repo daemons served by this same process (item 68).
+        self.peer_daemons: dict[str, Daemon] = {}
+        self.resources: ResourceGovernor | None = None
+        self._resource_task: asyncio.Task[None] | None = None
+        #: Item 240/ADR 0007: live BrainDoc projections when ``crdt_enabled``.
+        self.crdt: CrdtProjector | None = None
+        self._crdt_sub: Any = None
+        self._crdt_task: asyncio.Task[None] | None = None
         self.paths: BurrowPaths = config.paths
         self.settings = config.settings
+        #: Stable origin id for relay events and chat identities on this machine.
+        self.origin_repo = repo_id_for(config.paths.repo_root)
+        #: Last presence payload per remote origin: {origin: {payload, seen_at}}.
+        self.remote_presence: dict[str, dict[str, Any]] = {}
         self.allow_multiple_repos = allow_multiple_repos
 
         self.database: Database | None = None
@@ -106,8 +164,12 @@ class Daemon:
             log_file=self.settings.log_file or str(self.paths.logs_dir / "daemon.log"),
         )
         self.paths.ensure()
-        self._guard_already_running()
-        self._write_pidfile()
+        if self._peer:
+            if not is_windows() and self.paths.socket_path.exists():
+                self.paths.socket_path.unlink(missing_ok=True)
+        else:
+            self._guard_already_running()
+            self._write_pidfile()
 
         # --- observability (Stage 16, items 212-213) -----------------------
         # Before anything else so spans opened during startup are attributed to
@@ -124,6 +186,9 @@ class Daemon:
         )
 
         # --- database -----------------------------------------------------
+        # OPENBURROW_STATE_DIR can point outside runtime_dir; create it here so
+        # the daemon starts instead of SQLite failing with "unable to open".
+        self.paths.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.database = await init_database(
             self.config.db_url,
             echo=self.settings.db_echo,
@@ -159,6 +224,22 @@ class Daemon:
             human_email=self.settings.governance_human_email,
         )
         await self.sessions.start()
+        self.resources = ResourceGovernor(self.settings)
+        if self.resources.enabled and self.bus is not None:
+            self._resource_task = asyncio.create_task(self._resource_loop())
+
+        # --- CRDT projection (item 240/ADR 0007) ---------------------------
+        # `crdt_enabled` has a real consumer now: a bus subscription keeps one
+        # BrainDoc per session in sync so `brain.doc` can hand the web frontend
+        # a live Yjs update without trusting the CRDT as a record.
+        if self.settings.crdt_enabled and self.bus is not None:
+            scope = str(getattr(getattr(self.config, "brain", None), "scope", "repo"))
+            crdt_repo = "org" if scope == "org" else repo_id_for(self.paths.repo_root)
+            self.crdt = CrdtProjector(self.database, repo_id=crdt_repo)
+            self._crdt_sub = self.bus.subscribe(event_types=None)
+            self._crdt_task = asyncio.create_task(self._crdt_loop())
+            self._tasks.add(self._crdt_task)
+            self._crdt_task.add_done_callback(self._tasks.discard)
 
         # --- recovery (Stage 12) -----------------------------------------
         # Built after sessions.start() because the manager wires its own
@@ -181,7 +262,11 @@ class Daemon:
         # the local re-emit path so relayed facts land on this bus with the
         # `relay` trust boundary rather than impersonating local ones.
         self.relay: RelayClient | None = (
-            RelayClient(self.config.settings, room=self.config.settings.relay_workspace)
+            RelayClient(
+                self.config.settings,
+                room=self.config.settings.relay_workspace,
+                origin_repo=self.origin_repo,
+            )
             if self.config.settings.relay_enabled
             else None
         )
@@ -199,7 +284,8 @@ class Daemon:
         self._register_handlers()
         endpoint = await self.ipc.start()
 
-        self._install_signal_handlers()
+        if not self._peer:
+            self._install_signal_handlers()
 
         # --- chaos (Stage 20) ---------------------------------------------
         # Announced on the bus so a chaos run is always on the record — a fault
@@ -229,7 +315,10 @@ class Daemon:
             # Kept on the task set: an unreferenced feeder loop can be
             # garbage-collected mid-flight, silently cutting the relay off.
             self._tasks.add(asyncio.create_task(self._relay_loop()))
+            self._tasks.add(asyncio.create_task(self._presence_loop()))
 
+        if not self._peer and getattr(self.settings, "daemon_multi_repo", True):
+            await self._start_peer_repos()
         log.info(
             "daemon.ready",
             endpoint=endpoint,
@@ -263,29 +352,212 @@ class Daemon:
         except Exception as exc:
             log.error("notify.loop_failed", error=str(exc))
 
+    async def _crdt_loop(self) -> None:
+        """Refresh live BrainDoc projections from bus events (item 240/ADR 0007)."""
+        assert self.crdt is not None and self._crdt_sub is not None and self.bus is not None
+        try:
+            async for event in self.bus.listen(self._crdt_sub, idle_timeout=None):
+                try:
+                    await self.crdt.apply_event(event)
+                except Exception as exc:
+                    log.warning("brain.crdt.event_failed", error=str(exc))
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.error("brain.crdt.loop_failed", error=str(exc))
+
     async def _relay_loop(self) -> None:
         """Feed bus events to the relay client's outbound queue until shutdown."""
         assert self.relay is not None and self._relay_sub is not None
         assert self.bus is not None
         try:
             async for event in self.bus.listen(self._relay_sub, idle_timeout=None):
+                # A relayed fact is not local truth: publishing it back made two
+                # daemons ping-pong every event forever, each hop stamping its
+                # own origin id and re-waking the peer's chat pipeline.
+                if isinstance(event.get("payload"), dict) and event["payload"].get("relayed"):
+                    continue
                 self.relay.offer(event)
         except asyncio.CancelledError:
             return
         except Exception as exc:
             log.error("relay.loop_failed", error=str(exc))
 
+    def _presence_payload(self) -> dict[str, Any]:
+        assert self.sessions is not None
+        owner = (
+            str(self.settings.relay_owner or "").strip()
+            or str(self.settings.governance_human_id or "").strip()
+            or self.paths.repo_root.name
+        )
+        agents: list[dict[str, Any]] = []
+        from openburrow.adapters.room import lane_identity
+
+        for running in self.sessions.running_lanes():
+            lane = running.lane
+            agents.append(
+                {
+                    "identity": lane_identity(lane),
+                    "name": lane.name,
+                    "harness": lane.harness,
+                    "role": str(lane.role),
+                    "status": str(lane.status),
+                    "owner": lane.owner,
+                    "quiet": bool(lane.metadata.get("chat_quiet")),
+                    "session_id": lane.session_id,
+                    "lane_id": lane.id,
+                }
+            )
+        return {
+            "room": self.settings.relay_workspace,
+            "owner": owner,
+            "machine": self.paths.repo_root.name,
+            "origin_repo": self.origin_repo,
+            "agents": agents,
+        }
+
+    async def _presence_loop(self) -> None:
+        """Publish local room presence so other machines can list peers.
+
+        Polls the roster every half second and publishes as soon as it changes,
+        plus a 15s heartbeat so an idle machine's presence ages out honestly on
+        the peers that hold it. The old fixed 15s tick meant a lane started one
+        second after daemon boot stayed invisible to the room for a quarter
+        minute, which made the room feel broken on the other machines.
+        """
+        assert self.bus is not None and self.relay is not None
+        last_payload: dict[str, Any] | None = None
+        last_sent = 0.0
+        try:
+            while not self._stopping.is_set():
+                if not self.relay.connected:
+                    await asyncio.sleep(0.25)
+                    continue
+                payload = self._presence_payload()
+                now = time.monotonic()
+                if payload != last_payload or now - last_sent >= 15.0:
+                    with contextlib.suppress(Exception):
+                        await self.bus.emit(
+                            event_type="chat.presence",
+                            summary=f"presence: {len(payload['agents'])} local agent(s)",
+                            payload=payload,
+                        )
+                    last_payload = payload
+                    last_sent = now
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            return
+
     async def _relay_reemit(self, event: dict) -> None:
-        """Re-emit a relayed event onto the local bus (durable, then fan-out)."""
+        """Re-emit a relayed event onto the local bus (durable, then fan-out).
+
+        Remote chat messages addressed to a local lane are also handed to that
+        lane through the same inbound pipeline as a local message; presence
+        events update the peer cache instead of flooding the local bus. Chat
+        messages are emitted under each local session id so the room view sees
+        remote chatter in the same event stream as local chatter.
+        """
         assert self.bus is not None
+        raw_payload = event.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        remote_origin = str(payload.get("origin_repo") or "").strip()
+        if remote_origin and remote_origin == self.origin_repo:
+            return
+        event_type = str(event.get("event_type") or "")
+        if event_type == "chat.presence":
+            if remote_origin:
+                self.remote_presence[remote_origin] = {
+                    "payload": payload,
+                    "seen_at": time.monotonic(),
+                }
+            return
+        if event_type == "chat.message" and self.sessions is not None:
+            # The manager persists the room event on each local session stream
+            # before waking lanes; emitting a second copy here doubled every
+            # relayed line in the dashboard.
+            await self.sessions.deliver_remote_chat(payload, event)
+            return
         with contextlib.suppress(Exception):
-            await self.bus.emit(**event)
+            allowed = {
+                "event_type",
+                "session_id",
+                "thread_id",
+                "lane_id",
+                "task_id",
+                "task_state",
+                "priority",
+                "trust_boundary",
+                "summary",
+                "payload",
+                "correlation_id",
+            }
+            await self.bus.emit(**{k: v for k, v in event.items() if k in allowed})
 
     async def serve_forever(self) -> None:
         """Block until a shutdown signal arrives."""
         await self._stopping.wait()
 
-    async def stop(self, *, reason: str = "requested") -> None:
+    async def _resource_loop(self) -> None:
+        """Item 66: sample own CPU/memory and brake lane admissions."""
+        assert self.resources is not None and self.sessions is not None
+        interval = float(getattr(self.settings, "daemon_resource_interval_s", 5.0) or 5.0)
+        try:
+            while True:
+                reading, changed = self.resources.evaluate()
+                if changed:
+                    if reading.pressure:
+                        reasons = []
+                        if reading.over_cpu:
+                            reasons.append(
+                                f"cpu {reading.cpu_pct:.0f}% > {self.resources.max_cpu_pct:.0f}%"
+                            )
+                        if reading.over_mem:
+                            reasons.append(
+                                f"mem {reading.mem_mb:.0f}MB > {self.resources.max_mem_mb:.0f}MB"
+                            )
+                        reason = ", ".join(reasons) or "resource cap exceeded"
+                        self.sessions.set_admission_paused(True, reason=reason)
+                        if self.bus is not None:
+                            await self.bus.emit(
+                                event_type="daemon.resource_pressure",
+                                priority="high",
+                                summary=f"daemon over resource cap: {reason}",
+                                payload=self.resources.status(),
+                            )
+                    else:
+                        self.sessions.set_admission_paused(False)
+                        if self.bus is not None:
+                            await self.bus.emit(
+                                event_type="daemon.resource_normal",
+                                summary="daemon resource pressure cleared",
+                                payload=self.resources.status(),
+                            )
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.error("daemon.resource_loop_failed", error=str(exc))
+
+    async def _start_peer_repos(self) -> None:
+        """Item 68: start daemons for every registered repo in this process."""
+        from openburrow.core.paths import registered_repos
+
+        own = str(self.paths.repo_root)
+        for repo in registered_repos(global_dir=self.paths.global_dir):
+            if str(repo) == own or not repo.exists():
+                continue
+            if not any((repo / name).exists() for name in ("openburrow.yaml", "openburrow.yml")):
+                continue
+            try:
+                peer_config = load_config(repo)
+                peer = Daemon(peer_config, peer=True)
+                await peer.start()
+                self.peer_daemons[str(repo)] = peer
+                log.info("daemon.peer_started", repo=str(repo), endpoint=peer.paths.ipc_endpoint)
+            except Exception as exc:
+                log.warning("daemon.peer_failed", repo=str(repo), error=str(exc))
+
+    async def stop(self, *, reason: str = "requested") -> None:  # noqa: PLR0912
         """Graceful shutdown: drain, flush, clean up.
 
         The order matters. Lanes stop first so no new writes arrive, then the
@@ -296,6 +568,10 @@ class Daemon:
         if self._stopping.is_set():
             return
         self._stopping.set()
+        for peer in list(self.peer_daemons.values()):
+            with contextlib.suppress(Exception):
+                await peer.stop(reason=f"peer of {self.paths.repo_root}: {reason}")
+        self.peer_daemons.clear()
 
         grace = self.settings.daemon_shutdown_grace_s
         log.info("daemon.stopping", reason=reason, grace_s=grace)
@@ -314,6 +590,12 @@ class Daemon:
         if self._notify_task is not None:
             self._notify_task.cancel()
             self._notify_task = None
+        if self._resource_task is not None:
+            self._resource_task.cancel()
+            self._resource_task = None
+        if self._crdt_task is not None:
+            self._crdt_task.cancel()
+            self._crdt_task = None
 
         if self.relay is not None:
             await self.relay.stop()
@@ -334,7 +616,8 @@ class Daemon:
         if self.database is not None:
             await self.database.close()
 
-        self._remove_pidfile()
+        if not self._peer:
+            self._remove_pidfile()
         shutdown_observability()
         log.info("daemon.stopped", reason=reason, uptime_s=round(self.uptime_seconds, 1))
 
@@ -429,6 +712,7 @@ class Daemon:
             "daemon.status": self._h_status,
             "daemon.stop": self._h_stop,
             "daemon.health": self._h_health,
+            "daemon.repos": self._h_repos,
             # sessions
             "session.create": self._h_session_create,
             "session.list": self._h_session_list,
@@ -440,6 +724,10 @@ class Daemon:
             "lane.stop": self._h_lane_stop,
             "lane.status": self._h_lane_status,
             "lane.prompt": self._h_lane_prompt,
+            "lane.attach": self._h_lane_attach,
+            "lane.inbox": self._h_lane_inbox,
+            "lane.lock": self._h_lane_lock,
+            "lane.rollback": self._h_lane_rollback,
             # tasks
             "task.list": self._h_task_list,
             "task.get": self._h_task_get,
@@ -453,6 +741,12 @@ class Daemon:
             "adapters.list": self._h_adapters_list,
             "governance.policy_check": self._h_policy_check,
             "governance.policy_show": self._h_policy_show,
+            "recovery.requeue_orphans": self._h_recovery_requeue,
+            "recovery.reset_breaker": self._h_recovery_reset_breaker,
+            "recovery.clear_dead_letter": self._h_recovery_clear_dead_letter,
+            "recovery.checkpoints": self._h_recovery_checkpoints,
+            "git.inspect": self._h_git_inspect,
+            "daemon.pause_admission": self._h_pause_admission,
         }
 
         # The coordination, knowledge, audit, export and Radar surface lives in
@@ -478,6 +772,7 @@ class Daemon:
         assert self.sessions is not None and self.registry is not None
         return {
             "running": True,
+            "api_version": "1",
             "version": __version__,
             "pid": os.getpid(),
             "uptime_s": round(self.uptime_seconds, 1),
@@ -488,7 +783,43 @@ class Daemon:
             "recovery": self.recovery.status() if self.recovery is not None else {},
             "chaos": self.chaos.status() if self.chaos is not None else {},
             "relay": self.relay.status() if self.relay is not None else {"enabled": False},
+            "resources": self.resources.status() if self.resources is not None else {},
+            "crdt": {
+                "enabled": bool(self.settings.crdt_enabled),
+                "available": bool(self.crdt and self.crdt.available),
+                "sessions": len(self.crdt.docs) if self.crdt is not None else 0,
+                **(
+                    {"error": self.crdt.last_error}
+                    if self.crdt is not None and self.crdt.last_error
+                    else {}
+                ),
+            },
+            "repos": self._repos_snapshot(),
         }
+
+    def _repos_snapshot(self) -> list[dict[str, Any]]:
+        items = [
+            {
+                "repo_root": str(self.paths.repo_root),
+                "endpoint": self.paths.ipc_endpoint,
+                "role": "primary",
+                "active": True,
+            }
+        ]
+        for root, peer in self.peer_daemons.items():
+            items.append(
+                {
+                    "repo_root": root,
+                    "endpoint": peer.paths.ipc_endpoint,
+                    "role": "peer",
+                    "active": True,
+                }
+            )
+        return items
+
+    async def _h_repos(self, params: dict) -> dict:
+        """Item 68: list repos served by this daemon process."""
+        return {"repos": self._repos_snapshot()}
 
     def _begin_shutdown(self, reason: str) -> None:
         """Start shutdown in the background, keeping a strong reference.
@@ -563,6 +894,13 @@ class Daemon:
                 "hooks_loaded": len(self.notifier.hooks) if self.notifier is not None else 0,
             },
             "chaos": self.chaos.status() if self.chaos is not None else {"enabled": False},
+            "resources": self.resources.status() if self.resources is not None else {},
+            "crdt": {
+                "enabled": bool(self.settings.crdt_enabled),
+                "available": bool(self.crdt and self.crdt.available),
+                "sessions": len(self.crdt.docs) if self.crdt is not None else 0,
+            },
+            "repos": self._repos_snapshot(),
         }
 
     # --- session handlers --------------------------------------------------
@@ -575,6 +913,7 @@ class Daemon:
             base_branch=str(params.get("base_branch") or ""),
             owner=str(params.get("owner") or ""),
             tags=list(params.get("tags") or []),
+            extra_branches=list(params.get("extra_branches") or []),
             lanes=params.get("lanes"),
         )
         return session.model_dump(mode="json")
@@ -596,8 +935,155 @@ class Daemon:
     async def _h_session_show(self, params: dict) -> dict:
         assert self.sessions is not None
         session = await self.sessions.get_session(str(params.get("session", "")))
-        lanes = [r.lane.model_dump(mode="json") for r in self.sessions.running_lanes(session.id)]
+        lanes = [_lane_view(r.lane) for r in self.sessions.running_lanes(session.id)]
         return {"session": session.model_dump(mode="json"), "running_lanes": lanes}
+
+    async def _git_run(self, cwd: Path, *args: str) -> tuple[int, str, str]:
+        """Run a read-only git command with a hard timeout and no shell."""
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self.config.settings.git_bin,
+                *args,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            return 127, "", str(exc)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5.0)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            return 124, "", "git command timed out"
+        return (
+            int(process.returncode or 0),
+            stdout.decode("utf-8", errors="replace").strip(),
+            stderr.decode("utf-8", errors="replace").strip(),
+        )
+
+    async def _h_git_inspect(self, params: dict) -> dict:
+        """Read-only git view for the dashboard's Git View and Review & Ship pages."""
+        assert self.sessions is not None and self.database is not None
+        session = await self.sessions.get_session(str(params.get("session", "")))
+        limit = min(200, max(1, int(params.get("limit") or 40)))
+        root = self.paths.repo_root
+
+        _, branch, _ = await self._git_run(root, "rev-parse", "--abbrev-ref", "HEAD")
+        _, head, _ = await self._git_run(root, "rev-parse", "--short", "HEAD")
+        code, log_text, _ = await self._git_run(
+            root,
+            "log",
+            "--all",
+            f"-n{limit}",
+            "--date=iso-strict",
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%D",
+        )
+        commits: list[dict[str, str]] = []
+        if code == 0 and log_text:
+            for line in log_text.splitlines():
+                parts = line.split("\x1f")
+                if len(parts) < 6:
+                    continue
+                commits.append(
+                    {
+                        "sha": parts[0],
+                        "short": parts[1],
+                        "author": parts[2],
+                        "date": parts[3],
+                        "subject": parts[4],
+                        "refs": parts[5],
+                    }
+                )
+
+        async with self.database.session() as db_session:
+            lanes = await Repository(db_session).lanes_for_session(session.id)
+
+        lane_views: list[dict[str, Any]] = []
+        for lane in lanes:
+            worktree = Path(lane.worktree_path) if lane.worktree_path else None
+            entry: dict[str, Any] = {
+                "lane_id": lane.id,
+                "name": lane.name,
+                "harness": lane.harness,
+                "branch": lane.branch,
+                "base_commit": lane.base_commit,
+                "head_commit": lane.head_commit,
+                "worktree": lane.worktree_path,
+                "exists": bool(worktree and worktree.exists()),
+                "status": [],
+                "diffstat": "",
+                "current_branch": "",
+                "current_head": "",
+            }
+            if worktree and worktree.exists():
+                _, current_branch, _ = await self._git_run(
+                    worktree, "rev-parse", "--abbrev-ref", "HEAD"
+                )
+                _, current_head, _ = await self._git_run(worktree, "rev-parse", "--short", "HEAD")
+                status_code, status_text, _ = await self._git_run(worktree, "status", "--porcelain")
+                diff_code, diff_text, _ = await self._git_run(worktree, "diff", "--stat")
+                entry["current_branch"] = current_branch
+                entry["current_head"] = current_head
+                if status_code == 0:
+                    entry["status"] = [line for line in status_text.splitlines() if line]
+                if diff_code == 0:
+                    entry["diffstat"] = diff_text
+            lane_views.append(entry)
+
+        return {
+            "session_id": session.id,
+            "repo_root": str(root),
+            "branch": branch,
+            "head": head,
+            "commits": commits,
+            "lanes": lane_views,
+        }
+
+    async def _h_pause_admission(self, params: dict) -> dict:
+        """Manually pause or resume new lane admission (panic pause control)."""
+        assert self.sessions is not None
+        paused = bool(params.get("paused", True))
+        reason = str(params.get("reason") or ("paused from dashboard" if paused else ""))
+        self.sessions.set_admission_paused(paused, reason=reason if paused else "")
+        if self.bus is not None:
+            await self.bus.emit(
+                event_type="daemon.admission_paused" if paused else "daemon.admission_resumed",
+                priority="blocking" if paused else "normal",
+                summary=(
+                    f"lane admission paused: {reason}" if paused else "lane admission resumed"
+                ),
+                payload={"paused": paused, "reason": reason},
+            )
+        return {"paused": paused, "reason": reason}
+
+    async def _h_recovery_requeue(self, params: dict) -> dict:
+        assert self.recovery is not None
+        older = int(params.get("older_than_s") or 60)
+        requeued = await self.recovery.requeue_orphans(older_than_s=older)
+        return {"requeued": requeued, "count": len(requeued)}
+
+    async def _h_recovery_reset_breaker(self, params: dict) -> dict:
+        assert self.recovery is not None
+        harness = str(params.get("harness") or "").strip()
+        if not harness:
+            return {"error": "harness is required"}
+        return {"harness": harness, "breakers": self.recovery.reset_breaker(harness)}
+
+    async def _h_recovery_clear_dead_letter(self, params: dict) -> dict:
+        assert self.recovery is not None
+        lane_id = str(params.get("lane") or "").strip()
+        if not lane_id:
+            return {"error": "lane is required"}
+        return {"lane": lane_id, "recovery": self.recovery.clear_dead_letter(lane_id)}
+
+    async def _h_recovery_checkpoints(self, params: dict) -> list[dict]:
+        assert self.database is not None
+        session_id = str(params.get("session") or "")
+        async with self.database.session() as db_session:
+            repo = Repository(db_session)
+            rows = await repo.list_by(Checkpoint, session_id=session_id)
+        return [row.model_dump(mode="json") for row in rows]
 
     async def _h_session_resume(self, params: dict) -> dict:
         """Stage 12 resume: consume checkpoints and bring the lanes back up.
@@ -720,11 +1206,47 @@ class Daemon:
             session,
             name=str(params.get("name") or "lane"),
             harness=str(params.get("harness") or self.config.adapters.default),
-            role=str(params.get("role") or "implementer"),
+            role=str(params.get("role") or "peer"),
             owner=str(params.get("owner") or ""),
             claims=list(params.get("claims") or []),
         )
-        return lane.model_dump(mode="json")
+        return _lane_view(lane)
+
+    async def _h_lane_attach(self, params: dict) -> dict:
+        """Register a lane whose harness runs in the caller's own terminal pane.
+
+        Returns the gated command, env and cwd for the pane to run: the policy
+        gate and sandbox saw exactly this argv, so the pane must not alter it.
+        """
+        assert self.sessions is not None
+        session = await self.sessions.get_session(str(params.get("session", "")))
+        lane = await self.sessions.start_lane(
+            session,
+            name=str(params.get("name") or "agent"),
+            harness=str(params.get("harness") or self.config.adapters.default),
+            owner=str(params.get("owner") or ""),
+            attached=True,
+            in_place=bool(params.get("in_place", False)),
+            groups=[str(g) for g in params.get("groups") or []],
+        )
+        running = next(r for r in self.sessions.running_lanes() if r.lane.id == lane.id)
+        spec = running.adapter.attached_spec
+        assert spec is not None  # attach() always sets it
+        return {
+            "lane": _lane_view(lane),
+            "command": list(spec.command),
+            "env": dict(spec.env),
+            "cwd": str(spec.cwd),
+        }
+
+    async def _h_lane_inbox(self, params: dict) -> dict:
+        """Messages queued for an attached pane to type in; also its heartbeat."""
+        assert self.sessions is not None
+        lane_id = str(params.get("lane", ""))
+        running = next((r for r in self.sessions.running_lanes() if r.lane.id == lane_id), None)
+        if running is None:
+            return {"messages": [], "closed": True}
+        return {"messages": running.adapter.drain_inbox(), "closed": False}
 
     async def _h_lane_stop(self, params: dict) -> dict:
         assert self.sessions is not None
@@ -736,12 +1258,85 @@ class Daemon:
     async def _h_lane_status(self, params: dict) -> list[dict]:
         assert self.sessions is not None
         session = await self.sessions.get_session(str(params.get("session", "")))
-        return [r.lane.model_dump(mode="json") for r in self.sessions.running_lanes(session.id)]
+        return [_lane_view(r.lane) for r in self.sessions.running_lanes(session.id)]
+
+    async def _h_lane_lock(self, params: dict) -> dict:
+        """Human-typing lock: block agent prompts while a person drives the lane.
+
+        The lock lives in lane.metadata and is persisted, so it survives a view
+        refresh; it is checked by lane.prompt before an A2A task is submitted.
+        """
+        assert self.sessions is not None and self.bus is not None and self.database is not None
+        session = await self.sessions.get_session(str(params.get("session", "")))
+        lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        locked = bool(params.get("locked", True))
+        by = str(params.get("by") or session.owner or self.sessions.human_id or "human")
+        reason = str(params.get("reason") or "")
+        lane.metadata["human_lock"] = locked
+        lane.metadata["human_lock_by"] = by if locked else ""
+        lane.metadata["human_lock_reason"] = reason if locked else ""
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(lane)
+        await self.bus.emit(
+            event_type="lane.locked" if locked else "lane.unlocked",
+            session_id=session.id,
+            thread_id=session.thread_id,
+            lane_id=lane.id,
+            priority="blocking" if locked else "normal",
+            summary=(
+                f"{by} locked {lane.name} for human typing"
+                if locked
+                else f"{lane.name} unlocked for agent prompts"
+            ),
+            payload={"lane_id": lane.id, "locked": locked, "by": by, "reason": reason},
+        )
+        return _lane_view(lane)
+
+    async def _h_lane_rollback(self, params: dict) -> dict:
+        """Discard working-tree changes to one file inside a lane worktree."""
+        assert self.sessions is not None and self.bus is not None
+        session = await self.sessions.get_session(str(params.get("session", "")))
+        lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        raw_path = str(params.get("path") or "").strip()
+        if not raw_path or raw_path.startswith("/") or ".." in Path(raw_path).parts:
+            raise BusError(
+                "rollback path must be a relative file inside the lane worktree",
+                context={"path": raw_path, "lane_id": lane.id},
+            )
+        if not lane.worktree_path:
+            raise BusError("lane has no worktree to roll back", context={"lane_id": lane.id})
+
+        def _resolve_paths() -> tuple[Path, Path]:
+            base = Path(lane.worktree_path).resolve()
+            return base, (base / raw_path).resolve()
+
+        root, target = await asyncio.to_thread(_resolve_paths)
+        if root != target and root not in target.parents:
+            raise BusError("rollback path escapes the lane worktree", context={"path": raw_path})
+        code, _, detail = await self._git_run(root, "checkout", "--", raw_path)
+        if code != 0:
+            raise BusError(f"git checkout failed: {detail}", context={"path": raw_path})
+        await self.bus.emit(
+            event_type="lane.rolled_back",
+            session_id=session.id,
+            thread_id=session.thread_id,
+            lane_id=lane.id,
+            summary=f"{lane.name} rolled back {raw_path}",
+            payload={"lane_id": lane.id, "path": raw_path},
+        )
+        return {"rolled_back": True, "path": raw_path, "lane_id": lane.id}
 
     async def _h_lane_prompt(self, params: dict) -> dict:
         assert self.sessions is not None
         session = await self.sessions.get_session(str(params.get("session", "")))
         lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        if lane.metadata.get("human_lock"):
+            holder = str(lane.metadata.get("human_lock_by") or "a human")
+            raise BusError(
+                f"lane {lane.name!r} is locked for human typing by {holder}",
+                hint="Release the human-typing lock in the lane drawer before sending agent prompts.",
+                context={"lane_id": lane.id, "locked_by": holder},
+            )
         running = next((r for r in self.sessions.running_lanes() if r.lane.id == lane.id), None)
         if running is None:
             raise SessionNotFoundError(
@@ -749,16 +1344,86 @@ class Daemon:
                 hint="Start it with `burrow lane start`, or check `burrow session show`.",
                 context={"lane_id": lane.id},
             )
+        if not running.adapter.is_running:
+            # Fail here, before a task exists: otherwise the prompt hits a dead
+            # transport ("Pty is closed") and the task sits open until --wait
+            # times out, with nothing saying the harness was already gone.
+            raise BusError(
+                f"lane {lane.name!r} is not running: {_dead_lane_reason(running)}",
+                hint="See `burrow session show` and `burrow daemon logs`; restart the lane "
+                "once the cause is fixed.",
+                context={"lane_id": lane.id, "status": str(lane.status)},
+            )
         prompt = str(params.get("prompt") or "")
-        await running.adapter.send_prompt(lane, prompt)
+        authorized = (
+            str(params.get("by") or "")
+            or str(getattr(self.config.settings, "governance_human_id", "") or "")
+            or session.owner
+            or self.sessions.human_id
+            or "human"
+        )
+        # Item 41/42: the prompt is an A2A task, not a fire-and-forget write.
+        task = await self.sessions.lifecycle.submit(
+            session_id=session.id,
+            thread_id=session.thread_id or session.id,
+            requester_lane=str(params.get("requester_lane") or ""),
+            assignee_lane=lane.id,
+            title=prompt[:80] or "lane prompt",
+            instruction=prompt,
+            authorized_by=authorized,
+            step_id=str(params.get("step_id") or ""),
+            parent_task_id=str(params.get("parent_task_id") or ""),
+            delegation_id=str(params.get("delegation_id") or ""),
+            delegation_depth=int(params.get("delegation_depth") or 0),
+        )
+        await self.sessions.lifecycle.start(task, note="prompt sent to lane")
+        from openburrow.daemon.observability import span as _span
+
+        with _span("lane.prompt", **{"lane.name": lane.name, "harness": lane.harness}):
+            try:
+                await running.adapter.send_prompt(lane, prompt)
+            except Exception as exc:
+                # The harness died between the check above and the write. Close
+                # the task so nobody waits on it, and say why the pipe closed.
+                why = _dead_lane_reason(running)
+                await self.sessions.lifecycle.fail(task, error=f"prompt not delivered: {why}")
+                raise BusError(
+                    f"could not deliver the prompt to {lane.name!r}: {why}",
+                    hint="See `burrow session show` and `burrow daemon logs`.",
+                    context={"lane_id": lane.id, "transport_error": str(exc)},
+                ) from exc
+        self.sessions.record_lane_input(lane, prompt)
+        if params.get("wait"):
+            question = BusMessage(
+                session_id=session.id,
+                thread_id=session.thread_id or session.id,
+                task_id=task.id,
+                sender_lane=str(params.get("requester_lane") or ""),
+                sender_human=authorized if not params.get("requester_lane") else "",
+                recipients=[lane.id],
+                subject=prompt[:80],
+                body=prompt,
+                intent=Performative.INFORM,
+                requires_reply=True,
+            )
+            await self.sessions.lifecycle.request_input(
+                task, message=question, reason="waiting for lane reply"
+            )
         await self.bus.emit(  # type: ignore[union-attr]
             event_type="lane.prompted",
             session_id=session.id,
             lane_id=lane.id,
+            task_id=task.id,
+            task_state=str(task.state),
             summary=prompt[:200],
             payload={"prompt": prompt[:4096], "by": str(params.get("by") or "")},
         )
-        return {"delivered": True, "lane_id": lane.id}
+        return {
+            "delivered": True,
+            "lane_id": lane.id,
+            "task_id": task.id,
+            "task_state": str(task.state),
+        }
 
     # --- notify / hooks / standup handlers ---------------------------------
     async def _h_notify_test(self, params: dict) -> dict:

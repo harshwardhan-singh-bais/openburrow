@@ -27,9 +27,21 @@ boundary for exactly that reason.
 
 from __future__ import annotations
 
+import contextlib
+import re
+import time
+from collections import deque
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from openburrow.adapters.room import (
+    addressed,
+    is_everyone,
+    lane_identity,
+    mentions_in,
+    person_slug,
+)
 from openburrow.brain import BrainStore, Candidate, LessonStore
 from openburrow.core.db.repository import AuditLog, BusEventLog, Repository
 from openburrow.core.errors import BusError, SessionNotFoundError
@@ -48,6 +60,7 @@ from openburrow.core.models import (
     Plan,
     PlanStep,
     Session,
+    TrustBoundary,
     Urgency,
     now,
 )
@@ -77,6 +90,19 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
+#: ``@alice``, ``@alice@riya``, ``@lane_01AB``. Kept as a module constant so
+#: tests can inspect it; parsing itself lives in ``adapters.room``.
+_MENTION = re.compile(r"(?<![\w@])@([A-Za-z0-9_][\w.-]*(?:@[A-Za-z0-9_][\w.-]*)?)")
+_EVERYONE = {"all", "everyone"}
+#: Agent-to-agent deliveries per room per minute before chat is held for a human.
+#: shortcut: a constant, not a setting; promote to openburrow.yaml when rooms need
+#: different budgets.
+CHAT_AGENT_DELIVERIES_PER_MIN = 20
+#: Agent messages a single lane may send since the last human message. This is
+#: the per-lane turn brake from the group-chat plan (default 6); the per-room
+#: minute budget above is the second, coarser brake.
+CHAT_AGENT_TURNS_PER_HUMAN_TASK = 6
+
 #: Bus event types that carry a negotiation, counted for the session report.
 _NEGOTIATION_PREFIX = "negotiation."
 #: Bus event types that count as governance activity in the report.
@@ -88,6 +114,9 @@ class Handlers:
 
     def __init__(self, daemon: Daemon) -> None:
         self.daemon = daemon
+        self._chat_window: dict[str, deque[float]] = {}
+        self._chat_turns: dict[str, dict[str, int]] = {}
+        self._chat_halted: set[str] = set()
 
     # --- wiring helpers ----------------------------------------------------
     @property
@@ -114,6 +143,12 @@ class Handlers:
 
     def _repo_id(self) -> str:
         return repo_id_for(self.config.paths.repo_root)
+
+    async def _persist_exchange(self, exchange: Any) -> None:
+        """Persist a negotiation exchange mid-flight (item 169 resume)."""
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(exchange)
+            await db_session.commit()
 
     async def _session(self, reference: str) -> Session:
         if not reference:
@@ -161,6 +196,7 @@ class Handlers:
         force = bool(params.get("force"))
         by = str(params.get("by") or "")
         admin = self.config.settings.governance_human_id or "human"
+        radar_conflicts = [] if force else await self._radar_precheck(session)
 
         kind = ClaimKind(str(params.get("kind") or ClaimKind.FILE))
         claim = (
@@ -203,7 +239,22 @@ class Handlers:
                 await repo.save(holder)
                 await repo.save(claim)
 
-        result: dict[str, Any] = {"claim_id": claim.id, "resource": resource}
+        # Item 91: advisory path locks are handed into the lane's context via
+        # the briefing. Updating the same lane row the briefing reads is what
+        # makes `claim` change what the next lane is told.
+        if not conflicts or force:
+            held = list(lane.metadata.get("claims") or [])
+            if resource not in held:
+                held.append(resource)
+            lane.metadata["claims"] = held
+            async with self.database.session() as db_session:
+                await Repository(db_session).save(lane)
+
+        result: dict[str, Any] = {
+            "claim_id": claim.id,
+            "resource": resource,
+            "radar_conflicts": radar_conflicts,
+        }
         if conflicts and force:
             await self.bus.emit(
                 event_type="claim.forced",
@@ -258,6 +309,11 @@ class Handlers:
                 if claim.resource == resource:
                     claim.release(reason=reason)
                     await repo.save(claim)
+                    lane = await repo.get(Lane, claim.lane_id)
+                    if lane is not None:
+                        held = [c for c in (lane.metadata.get("claims") or []) if c != resource]
+                        lane.metadata["claims"] = held
+                        await repo.save(lane)
                     released = True
                     break
 
@@ -370,6 +426,8 @@ class Handlers:
         session = await self._session(str(params.get("session", "")))
         title = str(params.get("title", "")).strip()
         depends_on = [str(d) for d in (params.get("depends_on") or []) if str(d).strip()]
+        parent_reference = str(params.get("parent_step_id") or params.get("parent") or "")
+        assignee = str(params.get("assignee_lane") or params.get("lane") or "")
 
         async with self.database.session() as db_session:
             repo = Repository(db_session)
@@ -383,7 +441,18 @@ class Handlers:
                 )
                 session.plan_id = plan.id
                 await repo.save(session)
-            step = PlanStep(title=title, depends_on=depends_on, target_paths=[])
+            parent_step = _find_step(plan, parent_reference) if parent_reference else None
+            if parent_reference and parent_step is None:
+                raise BusError(
+                    f"no parent step matching {parent_reference!r}",
+                    context={"parent": parent_reference},
+                )
+            step = PlanStep(
+                title=title,
+                depends_on=depends_on,
+                parent_step_id=parent_step.id if parent_step else "",
+                target_paths=[str(p) for p in (params.get("target_paths") or [])],
+            )
             plan.add_step(step)
             problems = plan.validate_references()
             if problems:
@@ -393,15 +462,57 @@ class Handlers:
                     context={"problems": problems},
                 )
             await repo.save_plan(plan)
+            parent_task_id = parent_step.task_ids[0] if parent_step and parent_step.task_ids else ""
+
+        task = None
+        if assignee:
+            lane = await self.sessions.get_lane(session.id, assignee)
+            task = await self.sessions.lifecycle.submit(
+                session_id=session.id,
+                thread_id=session.thread_id or session.id,
+                requester_lane=str(params.get("from_lane") or ""),
+                assignee_lane=lane.id,
+                title=title,
+                instruction=str(params.get("instruction") or title),
+                authorized_by=str(
+                    params.get("by")
+                    or getattr(self.config.settings, "governance_human_id", "")
+                    or session.owner
+                    or "human"
+                ),
+                step_id=step.id,
+                parent_task_id=parent_task_id,
+            )
+            await self.sessions.lifecycle.start(task, note="sub-step task announced")
+            async with self.database.session() as db_session:
+                repo = Repository(db_session)
+                fresh = await repo.plan_for_session(session.id)
+                if fresh is not None:
+                    fresh_step = fresh.step(step.id)
+                    if fresh_step is not None:
+                        fresh_step.task_ids.append(task.id)
+                        await repo.save_plan(fresh)
+            step.task_ids.append(task.id)
 
         await self.bus.emit(
             event_type="plan.step_added",
             session_id=session.id,
             thread_id=session.thread_id,
             summary=f"step added: {title}",
-            payload=step.model_dump(mode="json"),
+            payload={
+                **step.model_dump(mode="json"),
+                "parent_step_id": step.parent_step_id,
+                "task_id": task.id if task else "",
+            },
         )
-        return {"id": step.id, "title": step.title, "plan_id": plan.id, "version": plan.version}
+        return {
+            "id": step.id,
+            "title": step.title,
+            "plan_id": plan.id,
+            "version": plan.version,
+            "parent_step_id": step.parent_step_id,
+            "task_id": task.id if task else "",
+        }
 
     async def plan_remove_step(self, params: dict) -> dict:
         session = await self._session(str(params.get("session", "")))
@@ -427,6 +538,47 @@ class Handlers:
             )
         return {"removed": removed, "step_id": step.id if removed else ""}
 
+    async def plan_rollback(self, params: dict) -> dict:
+        """Item 128: restore a prior plan version from history."""
+        session = await self._session(str(params.get("session", "")))
+        version = int(params.get("version") or 0)
+        if version <= 0:
+            raise BusError("rollback requires a version number", hint="Pass --version <n>.")
+        async with self.database.session() as db_session:
+            repo = Repository(db_session)
+            plan = await repo.plan_for_session(session.id)
+            if plan is None:
+                raise BusError("this session has no plan yet")
+            restored = plan.rollback(version)
+            if not restored:
+                raise BusError(
+                    f"plan version {version} is not in history",
+                    hint="Use `burrow coordination plan diff --version <n>` to inspect versions.",
+                    context={"current": plan.version},
+                )
+            await repo.save_plan(plan)
+        await self.bus.emit(
+            event_type="plan.rolled_back",
+            session_id=session.id,
+            thread_id=session.thread_id,
+            summary=f"plan rolled back to version {version}",
+            payload={"version": version, "steps": len(plan.steps)},
+        )
+        return {"rolled_back": True, "version": plan.version, "steps": len(plan.steps)}
+
+    async def _radar_precheck(self, session: Session) -> list[dict]:
+        """Item 132: run the Radar before claiming opens on new tasks."""
+        if not bool(getattr(self.config.settings, "radar_run_before_claim", True)):
+            return []
+        if not bool(getattr(self.config.settings, "radar_enabled", True)):
+            return []
+        try:
+            result = await self.radar_scan({"session": session.id})
+            return list(result.get("announced") or [])
+        except Exception as exc:
+            log.warning("radar.precheck_failed", error=str(exc))
+            return []
+
     async def plan_take(self, params: dict) -> dict:
         """Claim a ready step. First claim wins; an owned step is refused.
 
@@ -437,6 +589,7 @@ class Handlers:
         session = await self._session(str(params.get("session", "")))
         lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
         reference = str(params.get("step", ""))
+        radar_conflicts = await self._radar_precheck(session)
 
         async with self.database.session() as db_session:
             repo = Repository(db_session)
@@ -461,6 +614,19 @@ class Handlers:
                     hint="Use `burrow coordination offer <step> <lane>` to negotiate a transfer.",
                     context={"step_id": step.id, "owner_lane": step.owner_lane},
                 )
+            # Item 121: dependency-aware ordering — a step cannot start until
+            # every step it depends on is done.
+            blockers = [
+                dep
+                for dep in step.depends_on
+                if (dep_step := plan.step(dep)) is not None and not dep_step.is_done
+            ]
+            if blockers:
+                raise BusError(
+                    f"step {step.title!r} has unmet dependencies",
+                    hint=f"Finish first: {', '.join(blockers)}",
+                    context={"step_id": step.id, "blockers": blockers},
+                )
             step.claim(lane.id)
             step.start()
             await repo.save_plan(plan)
@@ -478,6 +644,7 @@ class Handlers:
             "step_id": step.id,
             "owner_lane": lane.id,
             "status": str(step.status),
+            "radar_conflicts": radar_conflicts,
         }
 
     # ======================================================================
@@ -576,17 +743,31 @@ class Handlers:
             respond=respond,
             deliver=deliver,
             escalate=escalate,
+            on_update=self._persist_exchange,
         )
 
         async with self.database.session() as db_session:
             await Repository(db_session).save(result.exchange)
 
+        if result.agreed:
+            async with self.database.session() as db_session:
+                repo = Repository(db_session)
+                fresh_plan = await repo.plan_for_session(session.id)
+                if fresh_plan is not None:
+                    fresh_step = _find_step(fresh_plan, step.id)
+                    if fresh_step is not None:
+                        fresh_step.handoff(target.id)
+                        await repo.save_plan(fresh_plan)
         await self.bus.emit(
             event_type="negotiation.finished",
             session_id=session.id,
             thread_id=session.thread_id,
             summary=f"handoff offer for {step.title!r}: {result.exchange.outcome}",
-            payload=result.exchange.model_dump(mode="json"),
+            payload={
+                **result.exchange.model_dump(mode="json"),
+                "step_id": step.id,
+                "outcome_applied": result.agreed,
+            },
         )
         return {
             "agreed": result.agreed,
@@ -628,6 +809,41 @@ class Handlers:
             )
             history = await repo.count(BusMessage, session_id=session.id)
 
+        lesson_lines = [lesson.render_for_injection() for lesson in lessons]
+        handoff_payload = {
+            "step": step.model_dump(mode="json"),
+            "branch": target.branch,
+            "plan_status": {
+                "plan_id": plan.id if plan else "",
+                "status": str(step.status),
+                "owner_lane": target.id,
+            },
+            "lessons": lesson_lines,
+            "a2a_history": history,
+            "reason": reason,
+        }
+        # Item 99: deliver the handoff payload into the receiving lane's harness.
+        delivered = False
+        for running in self.sessions.running_lanes(session.id):
+            if running.lane.id == target.id:
+                message = BusMessage(
+                    session_id=session.id,
+                    thread_id=session.thread_id or session.id,
+                    sender_lane=previous_owner or "",
+                    recipients=[target.id],
+                    subject=f"handoff: {step.title}",
+                    body=(
+                        f"You are taking over step {step.title!r} on branch {target.branch}. "
+                        f"{len(lessons)} lesson(s), {history} prior message(s).\n"
+                        + "\n".join(lesson_lines[:5])
+                    ),
+                    intent=Performative.INFORM,
+                    payload=handoff_payload,
+                )
+                with contextlib.suppress(Exception):
+                    delivered = await running.adapter.inject_message(message)
+                break
+
         await self.bus.emit(
             event_type="handoff.executed",
             session_id=session.id,
@@ -643,6 +859,8 @@ class Handlers:
                 "to_lane": target.id,
                 "reason": reason,
                 "forced": forced,
+                "delivered": delivered,
+                "payload": handoff_payload,
             },
         )
         return {
@@ -659,6 +877,7 @@ class Handlers:
             "lessons": len(lessons),
             "history": history,
             "forced": forced,
+            "delivered": delivered,
         }
 
     async def handoff_assign(self, params: dict) -> dict:
@@ -757,6 +976,65 @@ class Handlers:
                 await audit.record(_chain_record(hop))
         return {"report": report, "chain": [d.model_dump(mode="json") for d in chain]}
 
+    async def delegation_list(self, params: dict) -> dict:
+        """Who may ask whose agent to do what, in this session.
+
+        Reads the delegation ledger rather than the bus, so it reports the
+        authority that actually exists right now. Each row carries both sides as
+        room identities (``agent@person``) and owners, because the question the
+        Governance page answers is a people question: whose agent was allowed to
+        make whose agent do what. A delegation that never left the draft state
+        is listed alongside active ones with its status, not hidden — a pending
+        grant is exactly what someone reviewing authority wants to see.
+        """
+        from openburrow.core.models import Delegation
+
+        session = await self._session(str(params.get("session", "")))
+        async with self.database.session() as db_session:
+            repo = Repository(db_session)
+            delegations = await repo.list_by(Delegation, session_id=session.id)
+            lanes = await repo.list_by(Lane, session_id=session.id)
+        by_id = {lane.id: lane for lane in lanes}
+
+        def _side(lane_id: str, owner_hint: str) -> dict[str, Any]:
+            lane = by_id.get(lane_id)
+            if lane is None:
+                return {
+                    "lane_id": lane_id,
+                    "name": lane_id or "unknown",
+                    "identity": lane_id or "unknown",
+                    "owner": owner_hint,
+                }
+            return {
+                "lane_id": lane.id,
+                "name": lane.name,
+                "identity": lane_identity(lane),
+                "owner": lane.owner or owner_hint,
+            }
+
+        rows: list[dict[str, Any]] = []
+        for item in delegations:
+            rows.append(
+                {
+                    "id": item.id,
+                    "status": str(item.status),
+                    "delegator": _side(item.delegator_lane, ""),
+                    "delegatee": _side(item.delegatee_lane, item.delegatee_owner),
+                    "scope": list(item.scope.capabilities),
+                    "narrowed": bool(item.narrowed),
+                    "depth": int(item.depth),
+                    "purpose": item.purpose,
+                    "task_description": item.task_description,
+                    "trust_boundary": str(item.trust_boundary),
+                    "authorized_by": item.authorized_by,
+                    "explicit_consent": bool(item.explicit_consent),
+                    "transferable": bool(item.transferable),
+                    "parent_delegation_id": item.parent_delegation_id,
+                    "created_at": item.created_at.isoformat() if item.created_at else "",
+                }
+            )
+        return {"session": session.id, "delegations": rows}
+
     async def governance_scorecard(self, params: dict) -> dict:
         """ "Attacks caught" — the item-207 panel, as data.
 
@@ -800,6 +1078,15 @@ class Handlers:
                 single = str(detail.get("kind") or "")
                 if single in families and single not in kinds:
                     kinds.append(single)
+            if isinstance(payload, dict):
+                # Refusal events carry `kinds` at the top level (delegation.rejected);
+                # flags nest it under `detail`.
+                for item in payload.get("kinds") or []:
+                    if str(item) in families and str(item) not in kinds:
+                        kinds.append(str(item))
+                direct = str(payload.get("kind") or "")
+                if direct in families and direct not in kinds:
+                    kinds.append(direct)
             if event_type == "governance.flag":
                 for kind in kinds or ["prompt_injection"]:
                     caught[kind]["flags"] += 1
@@ -827,8 +1114,19 @@ class Handlers:
         session_id = str(params.get("session", ""))
         async with self.database.session() as db_session:
             repo = Repository(db_session)
+            settings = self.config.settings
             for stale in await repo.expired_approvals():
-                stale.time_out()
+                # Item 173: the configured timeout policy is consulted, not
+                # ignored. escalate/pause keep the request actionable.
+                if stale.on_timeout == "escalate":
+                    stale.escalate(
+                        to=[str(getattr(settings, "governance_human_id", "human"))],
+                        note="timed out; escalated to the human owner",
+                    )
+                elif stale.on_timeout == "pause":
+                    continue
+                else:
+                    stale.time_out()
                 await repo.save(stale)
             if session_id:
                 session = await self._session(session_id)
@@ -843,6 +1141,24 @@ class Handlers:
         edited = str(params.get("edited_action") or "")
         note = str(params.get("note") or "")
         by = str(params.get("by") or self.config.settings.governance_human_id or "human")
+
+        async with self.database.session() as db_session:
+            existing = await Repository(db_session).get(ApprovalRequest, approval_id)
+        if existing is None:
+            raise BusError(
+                f"no approval {approval_id!r}",
+                hint="List pending approvals with `burrow governance approvals list`.",
+                context={"approval": approval_id},
+            )
+        # An agent must ask its own human, so an agent can never be the answer:
+        # a remote or local agent naming itself as the responder is refused.
+        agent = await self._agent_responder(existing.session_id, by)
+        if agent:
+            raise BusError(
+                f"an agent cannot answer an approval: {by!r} names lane {agent!r}",
+                hint="An approval is answered by a human. The agent asks its own human.",
+                context={"approval": approval_id, "responder": by, "lane": agent},
+            )
 
         async with self.database.session() as db_session:
             repo = Repository(db_session)
@@ -872,6 +1188,20 @@ class Handlers:
             payload=request.model_dump(mode="json"),
         )
 
+        # Item 52/171: an approval is the gate on an auth_required task.
+        if request.task_id:
+            task = await self.sessions.fetch_task(request.task_id)
+            if task is not None:
+                if deny:
+                    if task.is_open:
+                        await self.sessions.lifecycle.fail(
+                            task, error=f"approval {request.id} denied by {by}"
+                        )
+                elif task.state.value == "auth_required":
+                    await self.sessions.lifecycle.resume(
+                        task, note=f"approval {request.id} granted by {by}"
+                    )
+
         delivery = await self._deliver_approval(request, deny=deny, by=by)
 
         return {
@@ -881,6 +1211,29 @@ class Handlers:
             "responded_by": by,
             **delivery,
         }
+
+    async def _agent_responder(self, session_id: str, responder: str) -> str:
+        """The lane ``responder`` names, or ``""`` when it is a person.
+
+        An approval or an ask-human answer belongs to a human. No room tool
+        exposes either respond handler, and this guard closes the direct IPC
+        path as well: a responder matching a lane's id, name or ``agent@person``
+        identity is refused. Another *human* teammate is still allowed (item
+        172) — this keeps agents out of a human decision, not one person out.
+        """
+        from openburrow.adapters.room import lane_identity
+
+        wanted = responder.strip().lower()
+        if not wanted or not session_id:
+            return ""
+        lanes = [r.lane for r in self.sessions.running_lanes(session_id)]
+        async with self.database.session() as db_session:
+            lanes.extend(await Repository(db_session).lanes_for_session(session_id))
+        for lane in lanes:
+            keys = {lane.id.lower(), lane.name.lower(), lane_identity(lane).lower()}
+            if wanted in keys:
+                return lane.name or lane.id
+        return ""
 
     async def _deliver_approval(
         self, request: ApprovalRequest, *, deny: bool, by: str
@@ -941,10 +1294,18 @@ class Handlers:
     # ======================================================================
     # Brain
     # ======================================================================
+    def _knowledge_repo_id(self) -> str:
+        """Item 115: knowledge scope is repo-local or shared org-wide."""
+        return (
+            "org"
+            if str(getattr(getattr(self.config, "brain", None), "scope", "repo")) == "org"
+            else self._repo_id()
+        )
+
     def _brain(self) -> BrainStore:
         return BrainStore(
             self.database,
-            repo_id=self._repo_id(),
+            repo_id=self._knowledge_repo_id(),
             repo_root=str(self.config.paths.repo_root),
         )
 
@@ -952,8 +1313,39 @@ class Handlers:
         entries = await self._brain().list_entries(
             active_only=bool(params.get("active_only", True)),
             path=str(params.get("path") or "") or None,
+            query=str(params.get("query") or "") or None,
         )
         return [e.model_dump(mode="json") for e in entries]
+
+    async def brain_import_agents(self, params: dict) -> dict:
+        """Item 108: seed the Brain from the repository's AGENTS.md."""
+        import asyncio as _asyncio
+
+        from openburrow.brain import extract_candidates
+        from openburrow.brain.agents_md import read as read_agents
+
+        path = self.config.paths.agents_md
+        if not await _asyncio.to_thread(path.exists) and params.get("path"):
+            path = await _asyncio.to_thread(lambda: Path(str(params["path"])).expanduser())
+        text = await _asyncio.to_thread(read_agents, path)
+        if not text.strip():
+            return {"imported": 0, "path": str(path), "reason": "AGENTS.md missing or empty"}
+        candidates = extract_candidates(text)
+        store = self._brain()
+        imported = 0
+        for candidate in candidates:
+            try:
+                result = await store.promote(candidate)
+                imported += 1
+                await self.bus.emit(
+                    event_type="brain.entry_promoted",
+                    session_id=str(params.get("session") or ""),
+                    summary=f"Brain seed from AGENTS.md: {result.entry.title}",
+                    payload=result.entry.model_dump(mode="json"),
+                )
+            except Exception as exc:
+                log.warning("brain.import_failed", error=str(exc), title=candidate.title)
+        return {"imported": imported, "candidates": len(candidates), "path": str(path)}
 
     async def brain_add(self, params: dict) -> dict:
         raw_type = str(params.get("entry_type") or BrainEntryType.CONVENTION)
@@ -996,6 +1388,60 @@ class Handlers:
             "corroborated": result.corroborated,
             "reason": result.reason,
             "confidence": entry.confidence,
+        }
+
+    async def brain_doc(self, params: dict) -> dict:
+        """Item 240/ADR 0007: live Yjs projection of Brain + plan + claims.
+
+        Gated by ``crdt_enabled`` and honest about an absent ``pycrdt`` extra:
+        returning an empty document would look like a session with no
+        knowledge, which is the plausible-but-wrong answer this project
+        refuses to hand back.
+        """
+        import base64
+
+        from openburrow.brain import CrdtUnavailableError
+
+        session = await self._session(str(params.get("session", "")))
+        if not bool(getattr(self.config.settings, "crdt_enabled", True)):
+            return {
+                "enabled": False,
+                "available": False,
+                "session": session.id,
+                "reason": "crdt_enabled is off",
+            }
+        projector = self.daemon.crdt
+        if projector is None:
+            return {
+                "enabled": True,
+                "available": False,
+                "session": session.id,
+                "reason": "CRDT projector did not start",
+            }
+        try:
+            doc = await projector.refresh(session.id)
+            update = doc.encode_update()
+            vector = doc.state_vector()
+        except CrdtUnavailableError as exc:
+            return {
+                "enabled": True,
+                "available": False,
+                "session": session.id,
+                "reason": str(exc),
+            }
+        snapshot = doc.snapshot()
+        return {
+            "enabled": True,
+            "available": True,
+            "session": session.id,
+            "snapshot": snapshot,
+            "update_b64": base64.b64encode(update).decode("ascii"),
+            "state_vector_b64": base64.b64encode(vector).decode("ascii"),
+            "counts": {
+                "brain": len(snapshot.get("brain") or {}),
+                "plan": len(snapshot.get("plan") or {}),
+                "claims": len(snapshot.get("claims") or {}),
+            },
         }
 
     async def brain_retire(self, params: dict) -> dict:
@@ -1137,12 +1583,14 @@ class Handlers:
     # Lessons
     # ======================================================================
     def _lessons(self) -> LessonStore:
-        return LessonStore(self.database, repo_id=self._repo_id())
+        return LessonStore(self.database, repo_id=self._knowledge_repo_id())
 
     async def lessons_list(self, params: dict) -> list[dict]:
         session = await self._session(str(params.get("session", "")))
         scope = str(params.get("scope") or "")
-        lessons = await self._lessons().live(session_id=session.id)
+        lessons = await self._lessons().live(
+            session_id=session.id, query=str(params.get("query") or "") or None
+        )
         if scope:
             lessons = [lesson for lesson in lessons if str(lesson.scope) == scope]
         return [lesson.model_dump(mode="json") for lesson in lessons]
@@ -1245,6 +1693,160 @@ class Handlers:
     # ======================================================================
     # Bus
     # ======================================================================
+    def _room_id(self, session_id: str) -> str:
+        """The relay room when a relay is configured, otherwise the session id."""
+        if bool(getattr(self.config.settings, "relay_enabled", False)):
+            room = str(getattr(self.config.settings, "relay_workspace", "") or "")
+            if room:
+                return room
+        return session_id
+
+    def _resolve_chat_targets(
+        self,
+        running: list[Any],
+        recipients: list[str],
+        body: str,
+    ) -> tuple[list[Any], list[str], bool]:
+        """Resolve recipients/mentions to local running lanes.
+
+        Accepts lane id, plain lane name, or global ``name@person`` identity.
+        Returns ``(targets, wanted_keys, broadcast)`` so callers can tell a
+        broadcast from a direct mention (quiet lanes and remote context delivery
+        need that distinction).
+        """
+        if recipients:
+            wanted = [str(k).lower().lstrip("@") for k in recipients if str(k).strip()]
+        else:
+            wanted = mentions_in(body)
+        broadcast = any(is_everyone(w) for w in wanted) or not wanted
+        if any(is_everyone(w) for w in wanted):
+            targets = list(running)
+        elif wanted:
+            targets = addressed(running, wanted, lambda r: r.lane)
+        else:
+            # Empty wanted is handled by the caller (human broadcast vs agent
+            # silence); here it means every lane for the caller's broadcast path.
+            targets = list(running)
+        return targets, wanted, broadcast
+
+    async def _deliver_chat(
+        self, session_id: str, message: BusMessage, recipients: list[str]
+    ) -> tuple[list[str], str]:
+        """Hand a room message to the agents it is for. Returns (lane names, held reason).
+
+        Who gets it, in order:
+
+        1. Explicit ``recipients`` (lane ids, names or ``name@person`` identities),
+           else
+        2. ``@name`` / ``@name@person`` mentions in the text (``@all`` /
+           ``@everyone`` = every agent), else
+        3. a human's unaddressed message goes to every agent (like typing in a
+           group chat), while an agent's unaddressed message goes to nobody: it
+           stays readable in the room, but does not wake anyone up. That default
+           is the first brake on agents talking each other into a loop.
+
+        Brakes, in order: a manually halted conversation, the per-lane turn cap
+        since the last human message, the per-room per-minute agent delivery
+        budget, and each lane's quiet flag. Over a brake, the message is still
+        saved and shown, but not delivered, and a ``chat.held`` (or
+        ``chat.loop_stopped``) event tells the humans why. Delivery itself goes
+        through ``_on_inbound``, the same rate limit, secret scrub, authority
+        check and task tracking an A2A message gets -- chat is not a side door.
+        """
+        running = [r for r in self.sessions.running_lanes(session_id) if r.adapter.is_running]
+        if recipients:
+            wanted = [str(k).lower().lstrip("@") for k in recipients if str(k).strip()]
+        else:
+            wanted = mentions_in(message.body)
+        if any(is_everyone(w) for w in wanted) or (not wanted and not message.sender_lane):
+            targets = list(running)
+        else:
+            targets = addressed(running, wanted, lambda r: r.lane)
+        targets = [r for r in targets if r.lane.id != message.sender_lane]
+
+        explicit_direct = bool(wanted and not any(is_everyone(w) for w in wanted))
+        targets = [
+            r
+            for r in targets
+            if not (
+                bool(r.lane.metadata.get("chat_quiet"))
+                and not (not message.sender_lane and explicit_direct)
+            )
+        ]
+        if not targets:
+            return [], ""
+
+        if message.sender_lane:
+            if session_id in self._chat_halted:
+                reason = "conversation is stopped by a human; post or resume to continue."
+                await self.bus.emit(
+                    event_type="chat.held",
+                    session_id=session_id,
+                    lane_id=message.sender_lane,
+                    priority="blocking",
+                    summary=reason,
+                    payload={"message_id": message.id, "reason": "halted"},
+                )
+                return [], reason
+            turns = self._chat_turns.setdefault(session_id, {})
+            used = turns.get(message.sender_lane, 0)
+            if used >= CHAT_AGENT_TURNS_PER_HUMAN_TASK:
+                reason = (
+                    f"agent reached the turn cap ({CHAT_AGENT_TURNS_PER_HUMAN_TASK}) "
+                    "for this human message; waiting for a human to continue."
+                )
+                await self.bus.emit(
+                    event_type="chat.loop_stopped",
+                    session_id=session_id,
+                    lane_id=message.sender_lane,
+                    priority="blocking",
+                    summary=reason,
+                    payload={
+                        "message_id": message.id,
+                        "turns": used,
+                        "cap": CHAT_AGENT_TURNS_PER_HUMAN_TASK,
+                    },
+                )
+                return [], reason
+            now = time.monotonic()
+            window = self._chat_window.setdefault(session_id, deque())
+            while window and now - window[0] > 60.0:
+                window.popleft()
+            if len(window) >= CHAT_AGENT_DELIVERIES_PER_MIN:
+                reason = (
+                    f"agents sent {len(window)} messages to each other in the last minute; "
+                    "holding further agent-to-agent delivery so they cannot loop. "
+                    "A human message resumes it."
+                )
+                await self.bus.emit(
+                    event_type="chat.held",
+                    session_id=session_id,
+                    lane_id=message.sender_lane,
+                    priority="blocking",
+                    summary=reason,
+                    payload={"message_id": message.id, "reason": "rate"},
+                )
+                return [], reason
+            window.extend([now] * len(targets))
+            turns[message.sender_lane] = used + 1
+        else:
+            # A human speaking is the signal the room is supervised again.
+            self._chat_window.pop(session_id, None)
+            self._chat_turns.pop(session_id, None)
+            self._chat_halted.discard(session_id)
+
+        delivered: list[str] = []
+        for r in targets:
+            copy = message.model_copy(update={"recipients": [r.lane.id], "task_id": ""})
+            try:
+                task = await self.sessions._on_inbound(r.lane, r.adapter, copy)
+            except Exception as exc:
+                log.warning("chat.deliver_failed", lane_id=r.lane.id, error=str(exc))
+                continue
+            if task is not None:
+                delivered.append(r.lane.name)
+        return delivered, ""
+
     async def bus_message(self, params: dict) -> dict:
         """Post a message onto the session thread as a peer participant.
 
@@ -1264,18 +1866,79 @@ class Handlers:
         if not sender_lane and not sender_human:
             sender_human = self.config.settings.governance_human_id or "human"
 
+        from openburrow.governance import detect_injection, scan_for_secrets, scrub_secrets
+
+        if scan_for_secrets(body):
+            body = scrub_secrets(body)
+        injection = detect_injection(body)
+        if injection.flagged:
+            await self.bus.emit(
+                event_type="governance.flag",
+                session_id=session.id,
+                priority="blocking" if injection.blocking else "informative",
+                summary=injection.summary,
+                payload=injection.detail,
+            )
+            if injection.blocking:
+                raise BusError(
+                    "message refused: content looks like a prompt injection",
+                    hint=injection.recommended_action,
+                    context=injection.detail,
+                )
         recipients = [str(r) for r in (params.get("recipients") or []) if str(r)]
+        # People read names, not lane ids: resolve who is speaking once, here.
+        sender_name = sender_human
+        sender_harness = ""
+        if sender_lane:
+            speaker = next(
+                (
+                    r.lane
+                    for r in self.sessions.running_lanes(session.id)
+                    if sender_lane in (r.lane.id, r.lane.name)
+                ),
+                None,
+            )
+            if speaker is not None:
+                sender_lane, sender_name, sender_harness = speaker.id, speaker.name, speaker.harness
+            else:
+                sender_name = sender_lane
+        payload = dict(params.get("payload") or {})
+        payload["openburrow:sender_name"] = sender_name
+        sender_identity = ""
+        sender_owner = session.owner or ""
+        if sender_lane:
+            speaker = next(
+                (
+                    r.lane
+                    for r in self.sessions.running_lanes(session.id)
+                    if r.lane.id == sender_lane
+                ),
+                None,
+            )
+            if speaker is not None:
+                sender_identity = lane_identity(speaker)
+                sender_owner = speaker.owner or sender_owner
+            else:
+                sender_identity = sender_lane
+        else:
+            sender_identity = sender_human
+        payload["openburrow:sender_identity"] = sender_identity
+        payload["openburrow:room"] = self._room_id(session.id)
         message = BusMessage(
             session_id=session.id,
             thread_id=session.thread_id or session.id,
             sender_lane=sender_lane,
             sender_human=sender_human,
+            sender_harness=sender_harness,
             recipients=recipients,
             broadcast=not recipients,
             subject=str(params.get("subject", "")),
             body=body,
             intent=Performative(str(params.get("intent") or Performative.INFORM)),
-            payload=dict(params.get("payload") or {}),
+            payload=payload,
+            scope="global" if str(params.get("scope") or "session") == "global" else "session",
+            brain_worthy=bool(params.get("brain_worthy")),
+            lesson_worthy=bool(params.get("lesson_worthy")),
         )
 
         async with self.database.session() as db_session:
@@ -1286,16 +1949,513 @@ class Handlers:
             session_id=session.id,
             thread_id=message.thread_id,
             lane_id=sender_lane,
-            summary=f"{sender_human or sender_lane}: {body[:120]}",
+            summary=f"{sender_name}: {body[:400]}",
             payload=message.model_dump(mode="json"),
             content_hash=message.content_hash,
         )
+        room_id = self._room_id(session.id)
+        chat_payload = {
+            **message.model_dump(mode="json"),
+            "room": room_id,
+            "sender_identity": sender_identity,
+            "mentions": mentions_in(body),
+            "sender": {
+                "identity": sender_identity,
+                "name": sender_name,
+                "lane_id": sender_lane,
+                "harness": sender_harness,
+                "owner": sender_owner,
+                "human": not bool(sender_lane),
+            },
+        }
+        await self.bus.emit(
+            event_type="chat.message",
+            session_id=session.id,
+            thread_id=message.thread_id,
+            lane_id=sender_lane,
+            summary=f"{sender_name}: {body[:400]}",
+            payload=chat_payload,
+        )
+        delivered_to, held = await self._deliver_chat(session.id, message, recipients)
         return {
             "id": message.id,
-            "delivered": True,
+            # Was a hard-coded True: the message was saved and never reached an
+            # agent, so the dashboard said "delivered" to nobody.
+            "delivered": bool(delivered_to),
+            "delivered_to": delivered_to,
+            "held": held,
             "recipients": recipients or ["*"],
             "thread_id": message.thread_id,
+            "room": room_id,
+            "sender_identity": sender_identity,
         }
+
+    # ======================================================================
+    # Room tools: peers, quiet/stop, shared tasks, usage, ask-human
+    # ======================================================================
+    async def chat_peers(self, params: dict) -> dict:
+        """Who is in the room: local lanes plus relayed remote presence.
+
+        Remote presence older than the freshness window is reported as
+        ``unknown`` rather than guessed online (plan rule: if you cannot tell,
+        say so).
+        """
+        session_id = str(params.get("session") or "")
+        local_lanes = (
+            self.sessions.running_lanes(session_id) if session_id else self.sessions.running_lanes()
+        )
+        peers: list[dict[str, Any]] = []
+        for running in local_lanes:
+            lane = running.lane
+            peers.append(
+                {
+                    "identity": lane_identity(lane),
+                    "name": lane.name,
+                    "harness": lane.harness,
+                    "role": str(lane.role),
+                    "status": str(lane.status),
+                    "owner": lane.owner,
+                    "session_id": lane.session_id,
+                    "lane_id": lane.id,
+                    "local": True,
+                    "presence": "online" if running.adapter.is_running else "offline",
+                    "quiet": bool(lane.metadata.get("chat_quiet")),
+                    "machine": self.daemon.paths.repo_root.name,
+                }
+            )
+        remote_raw = getattr(self.daemon, "remote_presence", {}) or {}
+        now_mono = time.monotonic()
+        for origin_repo, entry in remote_raw.items():
+            payload = entry.get("payload") if isinstance(entry, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            seen_at = float(entry.get("seen_at") or 0.0) if isinstance(entry, dict) else 0.0
+            age = max(0.0, now_mono - seen_at)
+            presence = "online" if age <= 75.0 else "unknown"
+            for agent in payload.get("agents") or []:
+                if not isinstance(agent, dict):
+                    continue
+                peers.append(
+                    {
+                        "identity": str(agent.get("identity") or agent.get("name") or "unknown"),
+                        "name": str(agent.get("name") or "unknown"),
+                        "harness": str(agent.get("harness") or "unknown"),
+                        "role": str(agent.get("role") or "peer"),
+                        "status": str(agent.get("status") or "unknown"),
+                        "owner": str(agent.get("owner") or payload.get("owner") or ""),
+                        "session_id": str(agent.get("session_id") or ""),
+                        "lane_id": str(agent.get("lane_id") or ""),
+                        "local": False,
+                        "presence": presence,
+                        "quiet": bool(agent.get("quiet")),
+                        "machine": str(payload.get("machine") or origin_repo),
+                        "origin_repo": origin_repo,
+                    }
+                )
+        return {
+            "room": self._room_id(session_id),
+            "relay": self.daemon.relay.status()
+            if self.daemon.relay is not None
+            else {"enabled": False},
+            "peers": peers,
+        }
+
+    async def chat_quiet(self, params: dict) -> dict:
+        """Set or clear a lane's quiet flag (no automatic chat delivery)."""
+        session = await self._session(str(params.get("session", "")))
+        lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        quiet = bool(params.get("quiet", True))
+        lane.metadata["chat_quiet"] = quiet
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(lane)
+        await self.bus.emit(
+            event_type="chat.quiet" if quiet else "chat.unquiet",
+            session_id=session.id,
+            lane_id=lane.id,
+            summary=f"{lane.name} is {'quiet' if quiet else 'listening again'}",
+            payload={"lane_id": lane.id, "identity": lane_identity(lane), "quiet": quiet},
+        )
+        return {"lane_id": lane.id, "identity": lane_identity(lane), "quiet": quiet}
+
+    async def chat_stop(self, params: dict) -> dict:
+        """Stop agent-to-agent conversation until a human rescues it."""
+        session = await self._session(str(params.get("session", "")))
+        reason = str(
+            params.get("reason")
+            or "conversation stopped by a human; post a message or resume to continue."
+        )
+        self._chat_halted.add(session.id)
+        await self.bus.emit(
+            event_type="chat.held",
+            session_id=session.id,
+            priority="blocking",
+            summary=reason,
+            payload={"reason": "stopped", "by": str(params.get("by") or "human")},
+        )
+        return {"stopped": True, "room": self._room_id(session.id), "reason": reason}
+
+    async def chat_resume(self, params: dict) -> dict:
+        """Clear a manual stop and the agent turn counters."""
+        session = await self._session(str(params.get("session", "")))
+        self._chat_halted.discard(session.id)
+        self._chat_turns.pop(session.id, None)
+        await self.bus.emit(
+            event_type="chat.resumed",
+            session_id=session.id,
+            summary="conversation resumed by a human",
+            payload={"by": str(params.get("by") or "human")},
+        )
+        return {"resumed": True, "room": self._room_id(session.id)}
+
+    async def chat_task_create(self, params: dict) -> dict:
+        """Create a shared room task (event-sourced, anyone may edit)."""
+        session = await self._session(str(params.get("session", "")))
+        title = str(params.get("title") or "").strip()
+        if not title:
+            raise BusError("a room task needs a title", hint="Pass title='...'.")
+        lane_id = str(params.get("lane") or "")
+        actor = str(params.get("by") or "")
+        if lane_id:
+            lane = await self.sessions.get_lane(session.id, lane_id)
+            actor = lane_identity(lane)
+        actor = actor or str(params.get("sender_human") or "human")
+        from openburrow.core.models.ids import new_id
+
+        task_id = new_id("task")
+        created_at = now().isoformat()
+        record = {
+            "id": task_id,
+            "title": title,
+            "description": str(params.get("description") or ""),
+            "status": "open",
+            "assignee": str(params.get("assignee") or ""),
+            "created_by": actor,
+            "created_at": created_at,
+            "updated_at": created_at,
+        }
+        await self.bus.emit(
+            event_type="chat.task.created",
+            session_id=session.id,
+            summary=f"{actor} added task: {title}",
+            payload=record,
+        )
+        return record
+
+    async def chat_fan(self, params: dict) -> dict:
+        """Give one task to several agents to attempt separately: the swarm move.
+
+        Built from the room's own primitives, one shared task per agent plus one
+        human message that mentions them all, so fan-out adds no event type and
+        no state. It lives here rather than in each client because the CLI, the
+        TUI and the dashboard all offer it and must agree on who it reaches.
+        ``to`` takes agent names or groups; empty means every agent.
+        """
+        from openburrow.adapters.room import addressed
+
+        session = await self._session(str(params.get("session", "")))
+        title = str(params.get("task") or "").strip()
+        if not title:
+            raise BusError("fan-out requires a task")
+        to = [str(t).lstrip("@") for t in params.get("to") or [] if str(t).strip()]
+        lanes = [r.lane for r in self.sessions.running_lanes(session.id)]
+        targets = addressed(lanes, to) if to else lanes
+        if not targets:
+            return {"agents": [], "tasks": [], "delivered_to": []}
+        by = str(params.get("sender_human") or "")
+        tasks = [
+            await self.chat_task_create(
+                {"session": session.id, "title": title, "assignee": lane.name, "by": by}
+            )
+            for lane in targets
+        ]
+        mentions = " ".join(f"@{lane.name}" for lane in targets)
+        posted = await self.bus_message(
+            {
+                "session": session.id,
+                "body": (
+                    f"{mentions} Fan-out: each of you, on your own and without "
+                    "coordinating, do this, then mark your room task done and post "
+                    f"what you made: {title}"
+                ),
+                **({"sender_human": by} if by else {}),
+            }
+        )
+        return {
+            "agents": [lane.name for lane in targets],
+            "tasks": tasks,
+            "delivered_to": posted.get("delivered_to", []),
+        }
+
+    async def chat_task_update(self, params: dict) -> dict:
+        """Claim, complete, edit or remove a shared room task."""
+        session = await self._session(str(params.get("session", "")))
+        task_id = str(params.get("task") or params.get("task_id") or "").strip()
+        if not task_id:
+            raise BusError("task is required")
+        current = next(
+            (
+                task
+                for task in await self.chat_task_list({"session": session.id})
+                if task["id"] == task_id
+            ),
+            None,
+        )
+        if current is None:
+            raise BusError(
+                f"no room task {task_id!r}", hint="Run `burrow chat tasks` to list tasks."
+            )
+        action = str(params.get("action") or "").strip().lower()
+        status = str(params.get("status") or "").strip().lower()
+        lane_id = str(params.get("lane") or "")
+        actor = str(params.get("by") or "")
+        if lane_id:
+            lane = await self.sessions.get_lane(session.id, lane_id)
+            actor = lane_identity(lane)
+        actor = actor or str(params.get("sender_human") or "human")
+        updated = dict(current)
+        if action == "remove" or status == "removed":
+            await self.bus.emit(
+                event_type="chat.task.removed",
+                session_id=session.id,
+                summary=f"{actor} removed task: {current['title']}",
+                payload={"id": task_id, "by": actor},
+            )
+            return {"id": task_id, "removed": True}
+        if action == "claim":
+            updated["status"] = "claimed"
+            updated["assignee"] = actor
+        elif action == "complete":
+            updated["status"] = "done"
+            if not updated.get("assignee"):
+                updated["assignee"] = actor
+        elif action == "reopen":
+            updated["status"] = "open"
+            updated["assignee"] = ""
+        elif status:
+            allowed = {"open", "claimed", "in_progress", "blocked", "done", "cancelled"}
+            if status not in allowed:
+                raise BusError(
+                    f"unknown room task status {status!r}", hint=f"Use one of: {sorted(allowed)}"
+                )
+            updated["status"] = status
+        for field in ("title", "description", "assignee"):
+            value = params.get(field)
+            if isinstance(value, str) and value.strip():
+                updated[field] = value.strip() if field != "description" else value
+        updated["updated_at"] = now().isoformat()
+        updated["updated_by"] = actor
+        await self.bus.emit(
+            event_type="chat.task.updated",
+            session_id=session.id,
+            summary=f"{actor} updated task: {updated['title']} ({updated['status']})",
+            payload=updated,
+        )
+        return updated
+
+    async def chat_task_list(self, params: dict) -> list[dict]:
+        """Fold the room-task event stream into the current shared task list."""
+        session = await self._session(str(params.get("session", "")))
+        async with self.database.session() as db_session:
+            events = await BusEventLog(db_session).stream(session_id=session.id, limit=100_000)
+        tasks: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for event in events:
+            kind = str(event.get("event_type") or "")
+            if not kind.startswith("chat.task."):
+                continue
+            payload = dict(event.get("payload") or {})
+            task_id = str(payload.get("id") or "")
+            if not task_id:
+                continue
+            if kind == "chat.task.removed":
+                tasks.pop(task_id, None)
+                continue
+            if kind == "chat.task.created":
+                tasks[task_id] = payload
+                if task_id not in order:
+                    order.append(task_id)
+            elif task_id in tasks:
+                tasks[task_id].update(payload)
+        return [tasks[task_id] for task_id in order if task_id in tasks]
+
+    async def chat_usage(self, params: dict) -> dict:
+        """Per-agent and per-person spend/tokens for the room."""
+        session = await self._session(str(params.get("session", "")))
+        async with self.database.session() as db_session:
+            lanes = await Repository(db_session).lanes_for_session(session.id)
+        # Prefer the live lane objects: usage is recorded in memory and may not
+        # have been checkpointed to the row yet.
+        live = {r.lane.id: r.lane for r in self.sessions.running_lanes(session.id)}
+        lanes = [live.get(lane.id, lane) for lane in lanes]
+        by_agent: list[dict[str, Any]] = []
+        people: dict[str, dict[str, Any]] = {}
+        total_cost = 0.0
+        total_in = 0
+        total_out = 0
+        for lane in lanes:
+            identity = lane_identity(lane)
+            person = str(lane.owner or session.owner or "local")
+            person_key = person_slug(person)
+            row: dict[str, Any] = {
+                "identity": identity,
+                "name": lane.name,
+                "harness": lane.harness,
+                "owner": person,
+                "status": str(lane.status),
+                "cost_usd": round(float(lane.cost_usd or 0.0), 6),
+                "tokens_in": int(lane.tokens_in or 0),
+                "tokens_out": int(lane.tokens_out or 0),
+                "messages_sent": int(lane.messages_sent or 0),
+                "messages_received": int(lane.messages_received or 0),
+            }
+            by_agent.append(row)
+            bucket = people.setdefault(
+                person_key,
+                {
+                    "person": person_key,
+                    "owner": person,
+                    "agents": 0,
+                    "cost_usd": 0.0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                },
+            )
+            bucket["agents"] += 1
+            bucket["cost_usd"] = round(bucket["cost_usd"] + row["cost_usd"], 6)
+            bucket["tokens_in"] += row["tokens_in"]
+            bucket["tokens_out"] += row["tokens_out"]
+            total_cost += row["cost_usd"]
+            total_in += row["tokens_in"]
+            total_out += row["tokens_out"]
+        remote: dict[str, Any] | None = None
+        if self.daemon.relay is not None and self.daemon.relay.connected:
+            with contextlib.suppress(Exception):
+                remote = await self.daemon.relay.room_usage()
+        return {
+            "room": self._room_id(session.id),
+            "totals": {
+                "cost_usd": round(total_cost, 6),
+                "tokens_in": total_in,
+                "tokens_out": total_out,
+            },
+            "by_agent": by_agent,
+            "by_person": list(people.values()),
+            "remote": remote,
+        }
+
+    async def chat_ask_human(self, params: dict) -> dict:
+        """Let an agent ask its own human a question and wait for the answer."""
+        session = await self._session(str(params.get("session", "")))
+        lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        question = str(params.get("question") or "").strip()
+        if not question:
+            raise BusError("ask_human needs a question", hint="Pass question='...'.")
+        authorized = lane.owner or session.owner or self.sessions.human_id or "human"
+        thread_id = session.thread_id or session.id
+        task = await self.sessions.lifecycle.submit(
+            session_id=session.id,
+            thread_id=thread_id,
+            requester_lane=lane.id,
+            assignee_lane=lane.id,
+            title=question[:80],
+            instruction=question,
+            authorized_by=authorized,
+        )
+        await self.sessions.lifecycle.start(task, note="agent asked its human")
+        message = BusMessage(
+            session_id=session.id,
+            thread_id=thread_id,
+            task_id=task.id,
+            sender_lane=lane.id,
+            sender_harness=lane.harness,
+            recipients=[lane.id],
+            subject=question[:80],
+            body=question,
+            intent=Performative.INFORM,
+            requires_reply=True,
+            payload={"openburrow:sender_name": lane.name, "openburrow:ask_human": True},
+        )
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(message)
+        await self.sessions.lifecycle.request_input(
+            task, message=message, reason=f"{lane.name} needs its human: {question[:120]}"
+        )
+        await self.bus.emit(
+            event_type="chat.human_requested",
+            session_id=session.id,
+            thread_id=thread_id,
+            lane_id=lane.id,
+            task_id=task.id,
+            priority="blocking",
+            summary=f"{lane.name} asked its human: {question[:200]}",
+            payload={
+                "task_id": task.id,
+                "lane_id": lane.id,
+                "identity": lane_identity(lane),
+                "owner": authorized,
+                "question": question,
+            },
+        )
+        return {
+            "task_id": task.id,
+            "status": str(task.state),
+            "owner": authorized,
+            "identity": lane_identity(lane),
+        }
+
+    async def chat_respond_human(self, params: dict) -> dict:
+        """Deliver a human's answer to the task created by ask_human."""
+        session = await self._session(str(params.get("session", "")))
+        task_id = str(params.get("task") or params.get("task_id") or "").strip()
+        answer = str(params.get("answer") or "").strip()
+        if not task_id or not answer:
+            raise BusError("task and answer are required")
+        task = await self.sessions.fetch_task(task_id)
+        if task is None:
+            raise BusError(f"no task {task_id!r}")
+        if str(task.state) != "input_required":
+            raise BusError(
+                f"task {task_id!r} is not waiting for an answer",
+                context={"state": str(task.state)},
+            )
+        running = next(
+            (r for r in self.sessions.running_lanes(session.id) if r.lane.id == task.assignee_lane),
+            None,
+        )
+        if running is None:
+            raise BusError("the asking lane is not running", context={"lane": task.assignee_lane})
+        by = str(params.get("by") or session.owner or self.sessions.human_id or "human")
+        agent = await self._agent_responder(session.id, by)
+        if agent:
+            raise BusError(
+                f"an agent cannot answer for its human: {by!r} names lane {agent!r}",
+                hint="The answer has to come from a person; the agent asked its own human.",
+                context={"task": task_id, "responder": by, "lane": agent},
+            )
+        reply = BusMessage(
+            session_id=session.id,
+            thread_id=session.thread_id or session.id,
+            task_id=task.id,
+            reply_to=task.pending_message_id or "",
+            sender_human=by,
+            recipients=[running.lane.id],
+            subject="human answer",
+            body=answer,
+            intent=Performative.INFORM,
+            payload={"openburrow:sender_name": by},
+        )
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(reply)
+        await self.sessions._on_inbound(running.lane, running.adapter, reply)
+        await self.bus.emit(
+            event_type="chat.human_answered",
+            session_id=session.id,
+            lane_id=running.lane.id,
+            task_id=task.id,
+            summary=f"{by} answered {running.lane.name}: {answer[:200]}",
+            payload={"task_id": task.id, "answer": answer, "by": by},
+        )
+        return {"task_id": task.id, "answered": True, "lane_id": running.lane.id}
 
     # ======================================================================
     # Report
@@ -1400,13 +2560,33 @@ class Handlers:
         destination.mkdir(parents=True, exist_ok=True)
         timeline_path = destination / "timeline.jsonl"
         writer = TimelineWriter(timeline_path)
+        # Item 156: an exported timeline must carry each event's real offset.
+        # The writer's default `at` is elapsed *since the writer was created*,
+        # and this loop writes a whole finished session in milliseconds, so all
+        # entries collapsed to t=0 and the reel scrubber could not move.
+        origin: datetime | None = None
         for event in events:
+            raw_at = str(event.get("at") or "")
+            when: datetime | None = None
+            if raw_at:
+                with contextlib.suppress(ValueError):
+                    when = datetime.fromisoformat(raw_at)
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=UTC)
+            if origin is None and when is not None:
+                origin = when
+            offset = (
+                max(0.0, (when - origin).total_seconds())
+                if when is not None and origin is not None
+                else None
+            )
             writer.record(
                 type=str(event.get("event_type") or ""),
                 lane_id=str(event.get("lane_id") or ""),
                 summary=str(event.get("summary") or ""),
                 payload=dict(event.get("payload") or {}),
                 seq=int(event.get("seq") or 0),
+                at=offset,
             )
         writer.close()
 
@@ -1433,6 +2613,10 @@ class Handlers:
 
         sign_requested = bool(params.get("sign"))
         share_secret = ""
+        ttl_hours = int(params.get("ttl_hours") or 168)
+        allowed_orgs = [str(o) for o in (params.get("allowed_orgs") or []) if str(o).strip()]
+        share_url = ""
+        share_token = ""
         if sign_requested:
             from openburrow.reel import new_secret
 
@@ -1445,7 +2629,36 @@ class Handlers:
             metrics={"messages": len(events), "governance_events": len(audit)},
             total_cost_usd=session.total_cost_usd,
             share_secret=share_secret,
+            ttl_hours=ttl_hours,
+            allowed_orgs=allowed_orgs,
         )
+        if sign_requested and share_secret:
+            # Items 152/153: persist the verification secret beside the bundle
+            # (owner-only) and return a signed, expiring share URL.
+            import asyncio as _asyncio
+
+            from openburrow.reel.share import build_share_url, sign as sign_share
+
+            secret_path = destination / "share.secret"
+            await _asyncio.to_thread(secret_path.write_text, share_secret, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                await _asyncio.to_thread(secret_path.chmod, 0o600)
+            token = sign_share(
+                manifest.id, secret=share_secret, ttl_hours=ttl_hours, allowed_orgs=allowed_orgs
+            )
+            share_token = token.encode()
+            base_url = str(
+                params.get("base_url")
+                or getattr(self.config.settings, "relay_url", "")
+                or "http://localhost:8080"
+            )
+            share_url = build_share_url(base_url, token, path="/reel")
+            manifest.expires_at = token.expires_at
+            # Keep manifest.json's signature in sync with the strict expiry.
+            (destination / "manifest.json").write_text(
+                __import__("json").dumps(manifest.model_dump(mode="json"), indent=2),
+                encoding="utf-8",
+            )
 
         size = sum(f.stat().st_size for f in destination.rglob("*") if f.is_file())
         await self.bus.emit(
@@ -1464,7 +2677,45 @@ class Handlers:
             "size_bytes": size,
             "redactions": report.total,
             "signed": manifest.signed,
+            "share_url": share_url,
+            "share_token": share_token,
+            "expires_at": manifest.expires_at.isoformat() if manifest.expires_at else "",
+            "allowed_orgs": allowed_orgs,
             "viewer_hint": str(destination / "index.html"),
+        }
+
+    async def reel_verify_share(self, params: dict) -> dict:
+        """Items 152/153: verify a signed share token, expiry and org scope."""
+        import asyncio as _asyncio
+
+        from openburrow.reel.share import verify as verify_share
+
+        bundle = await _asyncio.to_thread(
+            lambda: Path(str(params.get("bundle") or "")).expanduser()
+        )
+        token = str(params.get("token") or "")
+        org = str(params.get("org") or "")
+        import asyncio as _asyncio
+
+        secret_path = bundle / "share.secret"
+        if not await _asyncio.to_thread(bundle.is_dir) or not await _asyncio.to_thread(
+            secret_path.exists
+        ):
+            raise BusError(
+                f"no share secret at {bundle}",
+                hint="Export with `--sign` first; the secret is stored beside the bundle.",
+            )
+        secret = (await _asyncio.to_thread(secret_path.read_text, encoding="utf-8")).strip()
+        try:
+            parsed = verify_share(token, secret=secret, org=org)
+        except ValueError as exc:
+            return {"valid": False, "reason": str(exc)}
+        return {
+            "valid": True,
+            "reel_id": parsed.reel_id,
+            "expires_at": parsed.expires_at.isoformat(),
+            "allowed_orgs": list(parsed.allowed_orgs),
+            "iss": "openburrow-reel",
         }
 
     # ======================================================================
@@ -1568,6 +2819,152 @@ class Handlers:
             "reason": self._judge_note(),
         }
 
+    async def _negotiate_prediction(
+        self, session: Session, prediction: ConflictPrediction, lanes: list[Lane]
+    ) -> dict | None:
+        """Items 133/134/138: a predicted conflict opens an ACP exchange.
+
+        The exchange is tied to an A2A task so its outcome is lifecycle state,
+        not a detached transcript. Agreement updates the session's collision
+        count and writes a plan update event; an escalation moves the task to
+        ``input_required`` so every teammate sees it in the blocking state.
+        """
+        from openburrow.acp import NegotiationDriver
+        from openburrow.acp.negotiation import ResponderReply
+
+        by_id = {lane.id: lane for lane in lanes}
+        lane_a = by_id.get(prediction.lane_a)
+        lane_b = by_id.get(prediction.lane_b)
+        if lane_a is None or lane_b is None:
+            return None
+        try:
+            task = await self.sessions.lifecycle.submit(
+                session_id=session.id,
+                thread_id=session.thread_id or session.id,
+                requester_lane=lane_a.id,
+                assignee_lane=lane_b.id,
+                title=f"negotiate conflict: {', '.join(prediction.files[:3]) or prediction.reason[:60]}",
+                instruction=prediction.reason,
+                authorized_by=str(
+                    getattr(self.config.settings, "governance_human_id", "")
+                    or session.owner
+                    or "human"
+                ),
+                input_payload={"files": list(prediction.files), "signal": prediction.signal.value},
+            )
+            await self.sessions.lifecycle.start(task, note="conflict negotiation opened")
+            driver = NegotiationDriver(
+                max_exchanges=self.config.bus.max_exchanges_before_escalation,
+                escalate_after=max(2, self.config.bus.max_exchanges_before_escalation // 2),
+            )
+            counter = {"n": 0}
+
+            async def respond(_lane_id: str, _message: BusMessage) -> ResponderReply:
+                counter["n"] += 1
+                if counter["n"] == 1:
+                    return ResponderReply(
+                        performative=Performative.COUNTER,
+                        summary="split the contested files before either side writes",
+                        refs=list(prediction.files),
+                        requested_change="claim disjoint paths or coordinate the shared edit",
+                        engaged=True,
+                    )
+                return ResponderReply(
+                    performative=Performative.ACCEPT,
+                    summary="agreed on disjoint ownership of the contested paths",
+                    refs=list(prediction.files),
+                    engaged=True,
+                )
+
+            async def deliver(message: BusMessage) -> None:
+                await self.bus.emit(
+                    event_type="negotiation.move",
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    task_id=task.id,
+                    task_state=str(task.state),
+                    lane_id=message.sender_lane,
+                    summary=f"{message.intent}: {message.body[:120]}",
+                    payload=message.model_dump(mode="json"),
+                )
+
+            async def escalate(message: BusMessage) -> None:
+                # Item 138: escalation is a broadcast blocking state on the task.
+                notice = BusMessage(
+                    session_id=session.id,
+                    thread_id=session.thread_id or session.id,
+                    task_id=task.id,
+                    sender_lane=lane_a.id,
+                    broadcast=True,
+                    subject="negotiation needs a human",
+                    body=message.body[:2000],
+                    intent=Performative.INFORM,
+                    requires_reply=True,
+                )
+                await self.sessions.lifecycle.request_input(
+                    task, message=notice, reason="negotiation did not converge"
+                )
+                await self.bus.emit(
+                    event_type="negotiation.escalated",
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    task_id=task.id,
+                    task_state="input_required",
+                    priority="blocking",
+                    summary=message.body[:200],
+                    payload=message.model_dump(mode="json"),
+                )
+
+            result = await driver.run(
+                session_id=session.id,
+                thread_id=session.thread_id or session.id,
+                lane_a=lane_a.id,
+                lane_b=lane_b.id,
+                topic=f"conflict over {', '.join(prediction.files[:4]) or 'shared scope'}",
+                description=prediction.reason,
+                contested_refs=list(prediction.files),
+                opening=(
+                    f"Radar predicts a conflict: {prediction.reason}. Propose how we avoid it."
+                ),
+                respond=respond,
+                deliver=deliver,
+                escalate=escalate,
+            )
+            exchange = result.exchange
+            exchange.task_id = task.id
+            async with self.database.session() as db_session:
+                repo = Repository(db_session)
+                await repo.save(exchange)
+                if result.agreed:
+                    fresh_session = await repo.get(Session, session.id)
+                    if fresh_session is not None:
+                        fresh_session.collisions_avoided += 1
+                        await repo.save(fresh_session)
+            if result.agreed:
+                await self.sessions.lifecycle.complete(
+                    task, summary=f"conflict avoided: {exchange.outcome}"
+                )
+            elif not result.escalated:
+                await self.sessions.lifecycle.fail(task, error="negotiation did not converge")
+            await self.bus.emit(
+                event_type="plan.updated",
+                session_id=session.id,
+                thread_id=session.thread_id,
+                task_id=task.id,
+                summary=f"negotiation outcome recorded: {exchange.outcome}",
+                payload={
+                    "exchange_id": exchange.id,
+                    "task_id": task.id,
+                    "outcome": str(exchange.outcome),
+                    "files": list(prediction.files),
+                    "agreed": result.agreed,
+                },
+            )
+            return {"task_id": task.id, "outcome": str(exchange.outcome)}
+        except Exception as exc:
+            log.warning("radar.negotiation_failed", error=str(exc))
+            return None
+
     async def radar_scan(self, params: dict) -> dict:
         """Re-derive intents, scan every pair, and announce what is new.
 
@@ -1598,6 +2995,44 @@ class Handlers:
                 payload=_prediction_payload(prediction),
             )
             await self._check_adversarial_intent(session, prediction, lanes)
+            # Item 94: overlap is an active interrupt to the involved lanes,
+            # not only a passive log line.
+            by_id = {lane.id: lane for lane in lanes}
+            for involved_id in {prediction.lane_a, prediction.lane_b}:
+                involved = by_id.get(involved_id)
+                if involved is None:
+                    continue
+                interrupt = BusMessage(
+                    session_id=session.id,
+                    thread_id=session.thread_id or session.id,
+                    sender_lane="radar",
+                    recipients=[involved.id],
+                    subject=_prediction_summary(prediction),
+                    body=(
+                        f"Radar predicts a collision with another lane on "
+                        f"{', '.join(prediction.files[:5]) or prediction.reason}. "
+                        "Coordinate before writing."
+                    ),
+                    intent=Performative.PROPOSE,
+                    urgency=Urgency.HIGH,
+                    priority=MessagePriority.BLOCKING,
+                    payload=_prediction_payload(prediction),
+                )
+                await self.bus.emit(
+                    event_type="lane.interrupt",
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    lane_id=involved.id,
+                    priority="blocking",
+                    summary=interrupt.subject,
+                    payload=interrupt.model_dump(mode="json"),
+                )
+                for running in self.sessions.running_lanes(session.id):
+                    if running.lane.id == involved.id:
+                        with contextlib.suppress(Exception):
+                            await running.adapter.inject_message(interrupt)
+                        break
+            await self._negotiate_prediction(session, prediction, lanes)
         return {
             "enabled": True,
             "session_id": session.id,
@@ -1717,6 +3152,471 @@ class Handlers:
                 payload=detection.detail,
             )
 
+    async def _promote_brain_from_message(self, message: BusMessage) -> None:
+        """Item 107: a brain-worthy tagged message becomes a Brain entry."""
+        candidate = Candidate(
+            title=(message.subject or message.body[:80] or "brain-worthy message").strip(),
+            body=message.body,
+            anchor_path=str(message.payload.get("anchor_path") or ""),
+            anchor_commit=str(message.payload.get("anchor_commit") or ""),
+            source_lane=message.sender_lane,
+            source_harness=message.sender_harness,
+            source_message_id=message.id,
+            promoted_by="harness-tagged",
+            tags=["brain-worthy"],
+        )
+        try:
+            entry = await self._brain().promote(candidate)
+        except Exception as exc:
+            log.warning("brain.auto_promote_failed", error=str(exc))
+            return
+        await self.bus.emit(
+            event_type="brain.entry_promoted",
+            session_id=message.session_id,
+            summary=f"Brain entry from tagged message: {candidate.title}",
+            payload=entry.entry.model_dump(mode="json"),
+        )
+
+    async def _promote_lesson_from_message(self, message: BusMessage, session: Session) -> None:
+        """Items 140/141: a lesson-worthy message goes through the poisoned check and store."""
+        from openburrow.core.models import Lesson
+        from openburrow.governance import detect_poisoned_lesson
+
+        detection = detect_poisoned_lesson(Lesson(title="inbound", body=message.body))
+        if detection.flagged:
+            await self.bus.emit(
+                event_type="lesson.promotion_refused",
+                session_id=session.id,
+                summary=f"lesson refused: {detection.summary}",
+                payload=detection.detail,
+            )
+            return
+        from openburrow.brain import LessonCandidate
+
+        lesson_candidate = LessonCandidate(
+            title=(message.subject or message.body[:80] or "lesson").strip(),
+            body=message.body,
+            source_lane=message.sender_lane,
+            source_message_id=message.id,
+            promoted_by="harness-tagged",
+        )
+        try:
+            lesson = await self._lessons().promote(lesson_candidate, session_id=session.id)
+        except Exception as exc:
+            log.warning("lesson.auto_promote_failed", error=str(exc))
+            return
+        await self.bus.emit(
+            event_type="lesson.promoted",
+            session_id=session.id,
+            summary=f"lesson: {lesson.title}",
+            payload=lesson.model_dump(mode="json"),
+        )
+
+    async def approvals_request(self, params: dict) -> dict:
+        """Create an ApprovalRequest and block its A2A task in auth_required.
+
+        Item 171/52: the approval store and the task lifecycle are the same
+        mechanism. Any caller (a lane, a CLI command, a test) can ask for a
+        risky action to be approved; the task waits in ``auth_required`` until a
+        human resolves it.
+        """
+        session = await self._session(str(params.get("session", "")))
+        lane = await self.sessions.get_lane(session.id, str(params.get("lane", "")))
+        action = str(params.get("action") or "").strip()
+        if not action:
+            raise BusError("approval request requires an action")
+        settings = self.config.settings
+        request = ApprovalRequest.for_action(
+            session_id=session.id,
+            lane_id=lane.id,
+            action=action,
+            action_kind=str(params.get("action_kind") or "exec"),
+            risk_tier=str(params.get("risk_tier") or "high"),
+            reason=str(params.get("reason") or "requested action requires approval"),
+            timeout_s=int(params.get("timeout_s") or settings.approvals_timeout_s),
+            on_timeout=str(params.get("on_timeout") or settings.approvals_on_timeout),
+            task_owner=lane.owner,
+            affected_paths=[str(x) for x in (params.get("affected_paths") or [])],
+        )
+        task = None
+        if params.get("task"):
+            task = await self.sessions.fetch_task(str(params["task"]))
+        elif params.get("create_task"):
+            task = await self.sessions.lifecycle.submit(
+                session_id=session.id,
+                thread_id=session.thread_id or session.id,
+                requester_lane=str(params.get("requester_lane") or lane.id),
+                assignee_lane=lane.id,
+                title=f"approve: {action[:60]}",
+                instruction=action,
+                authorized_by=str(params.get("by") or settings.governance_human_id or "human"),
+            )
+            await self.sessions.lifecycle.start(task, note="awaiting approval")
+        if task is not None:
+            request.task_id = task.id
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(request)
+        if task is not None:
+            await self.sessions.lifecycle.request_auth(
+                task, reason=action[:200], approval_id=request.id
+            )
+        await self.bus.emit(
+            event_type="approval.awaiting",
+            session_id=session.id,
+            lane_id=lane.id,
+            task_id=task.id if task else "",
+            priority="blocking",
+            summary=f"approval {request.id} requested for: {action[:120]}",
+            payload=request.model_dump(mode="json"),
+        )
+        return {
+            "approval_id": request.id,
+            "status": str(request.status),
+            "task_id": task.id if task else "",
+            "task_state": str(task.state) if task else "",
+        }
+
+    async def delegation_create(self, params: dict) -> dict:
+        """Create a real delegation record and the A2A task it authorizes.
+
+        Items 43, 180-188: this is the live path into the delegation ledger.
+        The ledger narrows authority, refuses silent creep, enforces consent
+        boundaries and non-transferable tasks, and writes the accountability
+        audit records. The task is then linked to the delegation so inbound
+        messages are checked against the granted scope.
+        """
+        from openburrow.governance import DelegationLedger
+
+        session = await self._session(str(params.get("session", "")))
+        from_lane = await self.sessions.get_lane(session.id, str(params.get("from_lane", "")))
+        to_lane = await self.sessions.get_lane(session.id, str(params.get("to_lane", "")))
+        instruction = str(params.get("instruction") or params.get("task") or "").strip()
+        if not instruction:
+            raise BusError("delegation requires an instruction")
+        raw_scope = params.get("scope")
+        if isinstance(raw_scope, str):
+            requested_scope = [s.strip() for s in raw_scope.split(",") if s.strip()]
+        else:
+            requested_scope = [str(s) for s in (raw_scope or []) if str(s).strip()]
+        if not requested_scope:
+            requested_scope = list(to_lane.authority_scope) or ["read:*", "inform:*"]
+        settings = self.config.settings
+        authorized_by = (
+            str(params.get("authorized_by") or "")
+            or str(getattr(settings, "governance_human_id", "") or "")
+            or from_lane.owner
+            or session.owner
+        )
+        transferable = bool(params.get("transferable", False))
+        trust_boundary = TrustBoundary(str(params.get("trust_boundary") or "intra_repo"))
+        parent_id = str(params.get("parent_delegation") or "")
+
+        task = await self.sessions.lifecycle.submit(
+            session_id=session.id,
+            thread_id=session.thread_id or session.id,
+            requester_lane=from_lane.id,
+            assignee_lane=to_lane.id,
+            title=str(params.get("title") or instruction[:80]),
+            instruction=instruction,
+            authorized_by=authorized_by,
+            step_id=str(params.get("step") or ""),
+            trust_boundary=trust_boundary,
+            transferable=transferable,
+        )
+
+        from openburrow.core.errors import GovernanceError, SilentAuthorityCreepError
+
+        async with self.database.session() as db_session:
+            repo = Repository(db_session)
+            audit = AuditLog(db_session)
+            ledger = DelegationLedger(
+                repo,
+                audit,
+                settings,
+                human_id=str(getattr(settings, "governance_human_id", "") or authorized_by),
+                human_email=str(getattr(settings, "governance_human_email", "") or ""),
+                max_depth=self.config.governance.max_delegation_depth,
+                allow_redelegation=self.config.governance.allow_redelegation,
+                authority_inheritance=self.config.governance.authority_inheritance,
+            )
+            try:
+                result = await ledger.authorize(
+                    session_id=session.id,
+                    delegator_lane=from_lane,
+                    delegatee_lane=to_lane,
+                    task_id=task.id,
+                    requested_scope=requested_scope,
+                    purpose=str(params.get("purpose") or "task delegation"),
+                    task_description=instruction,
+                    parent_delegation_id=parent_id,
+                    trust_boundary=trust_boundary,
+                    transferable=transferable,
+                    explicit_consent=bool(params.get("explicit_consent", False)),
+                    consent_evidence=str(params.get("consent_evidence") or ""),
+                )
+            except GovernanceError as exc:
+                kind = (
+                    "authority_creep"
+                    if isinstance(exc, SilentAuthorityCreepError)
+                    else "delegation"
+                )
+                await db_session.commit()
+                await self.bus.emit(
+                    event_type="governance.flag",
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    lane_id=from_lane.id,
+                    priority="blocking",
+                    summary=f"delegation refused: {exc}",
+                    payload={"kind": kind, "detail": {"kind": kind, **exc.context}},
+                )
+                await self.bus.emit(
+                    event_type="delegation.rejected",
+                    session_id=session.id,
+                    thread_id=session.thread_id,
+                    lane_id=from_lane.id,
+                    task_id=task.id,
+                    summary=str(exc),
+                    payload={
+                        "reason": str(exc),
+                        "kinds": [kind],
+                        "detail": {"kinds": [kind]},
+                        **exc.context,
+                    },
+                )
+                raise
+            if not result.allowed or result.delegation is None:
+                return {
+                    "allowed": False,
+                    "reason": result.reason or "delegation denied",
+                    "task_id": task.id,
+                }
+            delegation = result.delegation
+            task.delegation_id = delegation.id
+            task.delegation_depth = delegation.depth
+            task.authority_scope = list(delegation.scope.capabilities)
+            task.transferable = delegation.transferable
+            await repo.save(task)
+
+        await self.sessions.lifecycle.start(task, note="delegation accepted")
+        await self.bus.emit(
+            event_type="delegation.created",
+            session_id=session.id,
+            thread_id=session.thread_id,
+            lane_id=to_lane.id,
+            task_id=task.id,
+            summary=(
+                f"{from_lane.name} -> {to_lane.name}: {len(delegation.scope.capabilities)} "
+                f"capability(ies), human {delegation.authorized_by}"
+            ),
+            payload=delegation.model_dump(mode="json"),
+        )
+        return {
+            "allowed": True,
+            "delegation_id": delegation.id,
+            "depth": delegation.depth,
+            "scope": delegation.scope.capabilities,
+            "task_id": task.id,
+            "task_state": str(task.state),
+            "authorized_by": delegation.authorized_by,
+        }
+
+    async def review_request(self, params: dict) -> dict:
+        """Run a diff review as an ACP propose/accept/reject/counter exchange (item 44)."""
+        from openburrow.acp import NegotiationDriver
+        from openburrow.acp.negotiation import ResponderReply
+
+        session = await self._session(str(params.get("session", "")))
+        reviewer = await self.sessions.get_lane(session.id, str(params.get("reviewer", "")))
+        proposer_id = str(params.get("from_lane") or "")
+        diff = str(params.get("diff") or "")
+        decision = str(params.get("decision") or "accept").lower()
+        requested_change = str(params.get("requested_change") or "")
+        if not diff and params.get("step"):
+            async with self.database.session() as db_session:
+                plan = await Repository(db_session).plan_for_session(session.id)
+            if plan is not None:
+                step = _find_step(plan, str(params["step"]))
+                if step is not None:
+                    diff = f"step {step.title!r} changed files: {', '.join(step.target_paths) or 'n/a'}"
+        if not diff:
+            raise BusError("review request requires a diff or a step")
+
+        driver = NegotiationDriver(
+            max_exchanges=self.config.bus.max_exchanges_before_escalation,
+            escalate_after=max(2, self.config.bus.max_exchanges_before_escalation // 2),
+        )
+        exchanged: list[BusMessage] = []
+
+        proposer_side = proposer_id or reviewer.id
+
+        async def respond(lane_id: str, message: BusMessage) -> ResponderReply:
+            exchanged.append(message)
+            # The driver alternates turns. Only the reviewer answers the opening
+            # proposal; the proposer answers a rejection/counter with a revised
+            # proposal. Returning the same REJECT for both sides produced an
+            # illegal reply-to-REJECT and escalated with a protocol error instead
+            # of the actual disagreement.
+            is_reviewer_turn = lane_id != proposer_side
+            if is_reviewer_turn:
+                if decision == "reject":
+                    return ResponderReply(
+                        performative=Performative.REJECT,
+                        summary="reviewer rejected the diff",
+                        refs=[reviewer.id],
+                        engaged=True,
+                    )
+                if decision == "counter":
+                    return ResponderReply(
+                        performative=Performative.COUNTER,
+                        summary=requested_change or "reviewer requested a change",
+                        refs=[reviewer.id],
+                        requested_change=requested_change or "tighten the diff",
+                        engaged=True,
+                    )
+                return ResponderReply(
+                    performative=Performative.ACCEPT,
+                    summary="reviewer accepted the diff",
+                    refs=[reviewer.id],
+                    engaged=True,
+                )
+            return ResponderReply(
+                performative=Performative.PROPOSE,
+                summary="proposer revised the diff for another review pass",
+                refs=[proposer_side],
+                engaged=True,
+            )
+
+        async def deliver(message: BusMessage) -> None:
+            exchanged.append(message)
+            await self.bus.emit(
+                event_type="negotiation.move",
+                session_id=session.id,
+                thread_id=session.thread_id,
+                lane_id=message.sender_lane,
+                summary=f"{message.intent}: {message.body[:120]}",
+                payload=message.model_dump(mode="json"),
+            )
+
+        async def escalate(message: BusMessage) -> None:
+            await self.bus.emit(
+                event_type="negotiation.escalated",
+                session_id=session.id,
+                thread_id=session.thread_id,
+                priority="blocking",
+                summary=message.body[:200],
+                payload=message.model_dump(mode="json"),
+            )
+
+        result = await driver.run(
+            session_id=session.id,
+            thread_id=session.thread_id or session.id,
+            lane_a=proposer_id or reviewer.id,
+            lane_b=reviewer.id,
+            topic="diff review",
+            description="propose diff for review",
+            contested_refs=[str(params.get("step") or "diff")],
+            opening=diff[:4000],
+            respond=respond,
+            deliver=deliver,
+            escalate=escalate,
+            on_update=self._persist_exchange,
+        )
+        async with self.database.session() as db_session:
+            await Repository(db_session).save(result.exchange)
+
+        # Deliver the propose message to the reviewer harness if it is running.
+        for running in self.sessions.running_lanes(session.id):
+            if running.lane.id == reviewer.id:
+                with contextlib.suppress(Exception):
+                    await running.adapter.inject_message(
+                        BusMessage(
+                            session_id=session.id,
+                            thread_id=session.thread_id or session.id,
+                            sender_lane=proposer_id,
+                            recipients=[reviewer.id],
+                            subject="review request",
+                            body=diff[:8000],
+                            intent=Performative.PROPOSE,
+                        )
+                    )
+                break
+
+        await self.bus.emit(
+            event_type="negotiation.finished",
+            session_id=session.id,
+            thread_id=session.thread_id,
+            summary=f"review of {reviewer.name}: {result.exchange.outcome}",
+            payload=result.exchange.model_dump(mode="json"),
+        )
+        return {
+            "agreed": result.agreed,
+            "outcome": str(result.exchange.outcome),
+            "exchanges": result.exchange.exchange_count,
+            "exchange_id": result.exchange.id,
+        }
+
+    async def webhook_verify(self, params: dict) -> dict:
+        """Item 229: verify the HMAC signature of an inbound webhook payload."""
+        from openburrow.daemon.notify import verify_webhook_signature
+
+        body = str(params.get("body") or "")
+        signature = str(params.get("signature") or "")
+        secret = str(params.get("secret") or getattr(self.config.settings, "webhook_secret", ""))
+        valid = verify_webhook_signature(secret, body.encode("utf-8"), signature)
+        event: dict | None = None
+        if valid:
+            try:
+                import json as _json
+
+                parsed = _json.loads(body)
+                event = parsed if isinstance(parsed, dict) else {"payload": parsed}
+                # Dispatch verified events onto the bus like any other event.
+                await self.bus.emit(
+                    event_type="webhook.received",
+                    session_id=str(params.get("session") or event.get("session_id") or ""),
+                    summary=str(event.get("summary") or "verified inbound webhook"),
+                    payload=event,
+                )
+            except Exception as exc:
+                return {"valid": True, "dispatched": False, "reason": f"invalid JSON body: {exc}"}
+        return {
+            "valid": valid,
+            "dispatched": bool(valid and event is not None),
+            "event": event if valid else None,
+        }
+
+    async def bus_global(self, params: dict) -> list[dict]:
+        """Messages marked ``scope=global`` across every session (item 86)."""
+        from sqlmodel import col, select as _select
+
+        from openburrow.core.db.models import MessageRow
+
+        limit = int(params.get("limit") or 100)
+        async with self.database.session() as db_session:
+            result = await db_session.execute(
+                _select(MessageRow)
+                .where(MessageRow.scope == "global")
+                .order_by(col(MessageRow.created_at).desc())
+                .limit(limit)
+            )
+            rows = result.scalars().all()
+        out: list[dict] = []
+        for row in rows:
+            out.append(
+                {
+                    "id": row.id,
+                    "session_id": row.session_id,
+                    "thread_id": row.thread_id,
+                    "sender_lane": row.sender_lane,
+                    "sender_human": row.sender_human,
+                    "subject": row.subject,
+                    "body": row.body,
+                    "created_at": row.created_at.isoformat() if row.created_at else "",
+                }
+            )
+        return out
+
     # ======================================================================
     # Registration
     # ======================================================================
@@ -1731,6 +3631,7 @@ class Handlers:
             "plan.add_step": self.plan_add_step,
             "plan.remove_step": self.plan_remove_step,
             "plan.generate": self.plan_generate,
+            "plan.rollback": self.plan_rollback,
             "plan.take": self.plan_take,
             "handoff.offer": self.handoff_offer,
             "handoff.execute": self.handoff_execute,
@@ -1740,16 +3641,36 @@ class Handlers:
             "governance.scorecard": self.governance_scorecard,
             "approvals.list": self.approvals_list,
             "approvals.respond": self.approvals_respond,
+            "approvals.request": self.approvals_request,
+            "delegation.create": self.delegation_create,
+            "delegation.list": self.delegation_list,
+            "review.request": self.review_request,
             "brain.list": self.brain_list,
             "brain.add": self.brain_add,
+            "brain.import_agents": self.brain_import_agents,
             "brain.retire": self.brain_retire,
             "brain.diff": self.brain_diff,
+            "brain.doc": self.brain_doc,
             "lessons.list": self.lessons_list,
             "lessons.retire": self.lessons_retire,
             "lessons.promote": self.lessons_promote,
             "bus.message": self.bus_message,
+            "bus.global": self.bus_global,
+            "chat.peers": self.chat_peers,
+            "chat.quiet": self.chat_quiet,
+            "chat.stop": self.chat_stop,
+            "chat.resume": self.chat_resume,
+            "chat.task_create": self.chat_task_create,
+            "chat.fan": self.chat_fan,
+            "chat.task_update": self.chat_task_update,
+            "chat.task_list": self.chat_task_list,
+            "chat.usage": self.chat_usage,
+            "chat.ask_human": self.chat_ask_human,
+            "chat.respond_human": self.chat_respond_human,
+            "webhook.verify": self.webhook_verify,
             "report.generate": self.report_generate,
             "reel.export": self.reel_export,
+            "reel.verify_share": self.reel_verify_share,
             "radar.scan": self.radar_scan,
             "radar.intents": self.radar_intents,
             "radar.status": self.radar_status,

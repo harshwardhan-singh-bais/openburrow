@@ -170,7 +170,10 @@ class TaskLifecycleManager:
         """
         task.block_on_input(message.id, reason or message.subject)
         await self.repo.save(message)
-        await self._emit(
+        # Persist the state transition as well as emitting it: without this the
+        # row stayed ``working`` while the in-memory task said ``input_required``
+        # and the Approvals page / ask_human flow could not see the blocking task.
+        await self._persist(
             task,
             event_type="task.input_required",
             summary=reason or message.subject,

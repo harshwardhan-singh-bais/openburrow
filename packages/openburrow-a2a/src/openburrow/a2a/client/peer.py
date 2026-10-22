@@ -210,6 +210,11 @@ class PeerClient:
                     "openburrow:intent": str(message.intent),
                     "openburrow:requiresReply": message.requires_reply,
                     "openburrow:messageId": message.id,
+                    "openburrow:brainWorthy": message.brain_worthy,
+                    "openburrow:lessonWorthy": message.lesson_worthy,
+                    "openburrow:trustBoundary": str(message.trust_boundary),
+                    "openburrow:delegationId": message.delegation_id,
+                    "openburrow:payload": message.payload,
                 },
             },
             "configuration": {"blocking": wait, "historyLength": 0},
@@ -240,7 +245,12 @@ class PeerClient:
         # own server emits snake_case. coerce_task_payload accepts both, which
         # is the difference between speaking A2A and only speaking to
         # ourselves. Unknown keys still fail validation downstream.
-        task = A2ATask.model_validate(coerce_task_payload(task_payload))
+        coerced = coerce_task_payload(task_payload)
+        # OpenBurrow's server dumps computed fields (is_open, content_hash, …)
+        # alongside columns; those are not inputs to the model, so drop anything
+        # it does not declare before validation.
+        coerced = {key: value for key, value in coerced.items() if key in A2ATask.model_fields}
+        task = A2ATask.model_validate(coerced)
         log.info(
             "a2a.message.delivered",
             peer=self.base_url,

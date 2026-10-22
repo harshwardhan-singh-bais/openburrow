@@ -157,8 +157,19 @@ class LaneA2AServer:
             lifespan="off",
         )
         self._server = uvicorn.Server(config)
-        task = asyncio.create_task(self._server.serve())
-        await self._wait_until_ready()
+        server = self._server
+
+        async def serve() -> None:
+            # uvicorn answers a failed bind with sys.exit(3). Inside a task that
+            # SystemExit escapes the event loop and kills the whole daemon, so
+            # every other lane died because one port was taken.
+            try:
+                await server.serve()
+            except SystemExit as exc:
+                raise OSError(f"could not bind {self.host}:{self.port}") from exc
+
+        task = asyncio.create_task(serve())
+        await self._wait_until_ready(task)
         self.port = self._resolve_bound_port()
         # Endpoint URLs are this server's to publish: it is the only thing that
         # knows the resolved port. `lane.status` is deliberately left alone —
@@ -175,7 +186,9 @@ class LaneA2AServer:
         )
         self._serve_task = task
 
-    async def _wait_until_ready(self, timeout: float = 10.0) -> None:
+    async def _wait_until_ready(
+        self, task: asyncio.Task[None] | None = None, timeout: float = 10.0
+    ) -> None:
         """Wait for the socket to accept, rather than assuming it does.
 
         A server that reports "started" before it can accept connections is a
@@ -186,8 +199,16 @@ class LaneA2AServer:
         deadline = asyncio.get_running_loop().time() + timeout
         port = self.port
         while asyncio.get_running_loop().time() < deadline:
+            if task is not None and task.done():
+                # Bind failed. Raise it here; probing on would reach whatever
+                # else holds the port and mistake its /health for ours.
+                task.result()
+                raise OSError(f"A2A server for {self.lane.id} exited during startup")
             if self._server is not None and getattr(self._server, "started", False):
                 return
+            if task is not None:
+                await asyncio.sleep(0.05)
+                continue
             try:
                 target = f"http://{self.host}:{port or self.port}/health"
                 async with httpx.AsyncClient(timeout=0.5) as client:
@@ -323,6 +344,8 @@ class LaneA2AServer:
         text = self._extract_text(raw_message)
         metadata = raw_message.get("metadata") or {}
 
+        raw_payload = metadata.get("openburrow:payload")
+        payload_extra: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
         return BusMessage(
             session_id=str(metadata.get("openburrow:sessionId") or self.lane.session_id),
             thread_id=str(metadata.get("openburrow:threadId") or self.lane.session_id),
@@ -332,9 +355,12 @@ class LaneA2AServer:
             recipients=[self.lane.id],
             subject=str(metadata.get("openburrow:subject") or text[:80]),
             body=text,
-            payload={"a2a": raw_message},
+            payload={"a2a": raw_message, **payload_extra},
             intent=metadata.get("openburrow:intent", "inform"),
             requires_reply=bool(metadata.get("openburrow:requiresReply", False)),
+            brain_worthy=bool(metadata.get("openburrow:brainWorthy", False)),
+            lesson_worthy=bool(metadata.get("openburrow:lessonWorthy", False)),
+            delegation_id=str(metadata.get("openburrow:delegationId") or ""),
         )
 
     @staticmethod

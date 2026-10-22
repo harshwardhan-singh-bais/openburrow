@@ -199,6 +199,7 @@ ROLE_SKILLS: dict[LaneRole, tuple[SkillSpec, ...]] = {
         ),
     ),
     LaneRole.OBSERVER: (),
+    LaneRole.PEER: (),
     LaneRole.IMPLEMENTER: (),
     LaneRole.CUSTOM: (),
 }

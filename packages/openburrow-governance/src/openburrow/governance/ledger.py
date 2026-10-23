@@ -462,7 +462,10 @@ class DelegationLedger:
         )
 
     async def _flag(self, flag: GovernanceFlag) -> None:
-        await self.repo.save(flag)
+        # There is no mutable flags table: a flag is an immutable fact, so it is
+        # recorded in the append-only AuditLog with the rest of the governance
+        # trail. Saving it through Repository raised "no table mapped" and turned
+        # every refusal into a crash instead of the intended governance error.
         await self.audit.record(
             AuditRecord(
                 session_id=flag.session_id,
@@ -491,6 +494,9 @@ def default_scope_for_role(role: str) -> AuthorityScope:
     mapping: dict[str, list[str]] = {
         "reviewer": ["read:*", "inform:*", "propose:*"],
         "implementer": ["read:*", "write:*", "exec:test", "propose:*"],
+        # The default, role-less lane: same as an implementer so "no role" never
+        # silently means "read-only".
+        "peer": ["read:*", "write:*", "exec:test", "propose:*"],
         "coordinator": ["read:*", "delegate:*", "adjudicate:*"],
         "observer": ["read:*"],
     }

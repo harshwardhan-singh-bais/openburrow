@@ -46,6 +46,7 @@ from openburrow.governance.detectors import (
     detect_poisoned_delegation,
     detect_poisoned_lesson,
     scan_for_secrets,
+    scrub_secrets,
 )
 from openburrow.governance.ledger import (
     AuthorizationResult,
@@ -85,4 +86,5 @@ __all__ = [
     "matches_path",
     "resolve_role",
     "scan_for_secrets",
+    "scrub_secrets",
 ]

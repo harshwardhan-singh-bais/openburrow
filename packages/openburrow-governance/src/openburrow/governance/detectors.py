@@ -505,6 +505,15 @@ def detect_cross_boundary_message(
     return TrustBoundary.INTRA_REPO
 
 
+def scrub_secrets(text: str) -> str:
+    """Replace secret-looking tokens with a fixed placeholder (item 201).
+
+    Same pattern the scanner uses; replacing rather than deleting keeps the
+    fact that something was redacted visible to a reader.
+    """
+    return _SECRET_PATTERN.sub("«redacted-secret»", text)
+
+
 def scan_for_secrets(text: str) -> list[str]:
     """Return any secret-looking tokens found in ``text``.
 
@@ -528,4 +537,5 @@ __all__ = [
     "detect_poisoned_delegation",
     "detect_poisoned_lesson",
     "scan_for_secrets",
+    "scrub_secrets",
 ]

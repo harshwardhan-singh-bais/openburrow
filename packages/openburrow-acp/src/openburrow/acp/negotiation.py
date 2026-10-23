@@ -47,6 +47,9 @@ Deliverer = Callable[[BusMessage], Awaitable[None]]
 #: Broadcasts an escalation to every lane in the session.
 Escalator = Callable[[BusMessage], Awaitable[None]]
 
+#: Persists an exchange after each mutation so a daemon crash can resume it.
+ExchangePersister = Callable[[NegotiationExchange], Awaitable[None]]
+
 
 @dataclass(slots=True)
 class ResponderReply:
@@ -112,6 +115,8 @@ class NegotiationDriver:
         confidence: float = 0.0,
         task_id: str = "",
         trust_boundary: TrustBoundary = TrustBoundary.INTRA_REPO,
+        exchange: NegotiationExchange | None = None,
+        on_update: ExchangePersister | None = None,
     ) -> NegotiationResult:
         """Run the exchange until agreement, rejection, or escalation.
 
@@ -119,53 +124,95 @@ class NegotiationDriver:
         so the transcript has a deterministic shape. Concurrency here would buy
         nothing and would make the transcript unreadable.
         """
-        exchange = NegotiationExchange(
-            session_id=session_id,
-            task_id=task_id,
-            trigger=trigger,
-            lane_a=lane_a,
-            lane_b=lane_b,
-            topic=topic,
-            description=description,
-            contested_refs=contested_refs,
-            predicted_conflict_confidence=confidence,
-            max_exchanges=self.max_exchanges,
-        )
+
+        async def notify() -> None:
+            if on_update is not None and exchange is not None:
+                await on_update(exchange)
+
+        resuming = exchange is not None
+        if exchange is None:
+            exchange = NegotiationExchange(
+                session_id=session_id,
+                task_id=task_id,
+                trigger=trigger,
+                lane_a=lane_a,
+                lane_b=lane_b,
+                topic=topic,
+                description=description,
+                contested_refs=contested_refs,
+                predicted_conflict_confidence=confidence,
+                max_exchanges=self.max_exchanges,
+            )
+        else:
+            # Resuming a persisted exchange: lane_a/lane_b/topic come from the
+            # record, not the caller, so a restart cannot silently retarget it.
+            lane_a = exchange.lane_a
+            lane_b = exchange.lane_b
+            topic = exchange.topic
+            contested_refs = list(exchange.contested_refs)
+            session_id = exchange.session_id
+            task_id = exchange.task_id
+            if not exchange.is_open:
+                return await self._finish(
+                    exchange,
+                    agreed=exchange.outcome == NegotiationOutcome.AGREED,
+                    escalated=exchange.outcome == NegotiationOutcome.ESCALATED,
+                )
 
         with bind_context(session_id=session_id, task_id=task_id):
             log.info(
-                "negotiation.started",
+                "negotiation.resumed" if resuming else "negotiation.started",
                 negotiation_id=exchange.id,
                 lane_a=lane_a,
                 lane_b=lane_b,
                 topic=topic,
             )
 
-            # --- opening move: lane A proposes -----------------------------
-            opener = build_performative_message(
-                performative=Performative.PROPOSE,
-                sender_lane=lane_a,
-                recipient_lane=lane_b,
-                session_id=session_id,
-                thread_id=thread_id,
-                topic=topic,
-                body=opening,
-                refs=contested_refs,
-                negotiation_id=exchange.id,
-            )
-            await deliver(opener)
-            exchange.add_move(
-                lane_id=lane_a,
-                performative=Performative.PROPOSE,
-                summary=opening[:200],
-                refs=contested_refs,
-                message_id=opener.id,
-            )
+            if resuming and exchange.moves:
+                last_move = exchange.moves[-1]
+                previous = last_move.performative
+                current_lane = lane_a if last_move.lane_id == lane_b else lane_b
+                last_message = BusMessage(
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    sender_lane=last_move.lane_id,
+                    recipients=[current_lane],
+                    subject=topic,
+                    body=last_move.summary,
+                    intent=last_move.performative,
+                    payload={
+                        "openburrow:negotiationId": exchange.id,
+                        "refs": list(last_move.refs),
+                    },
+                )
+                turns = len(exchange.moves)
+            else:
+                # --- opening move: lane A proposes -------------------------
+                opener = build_performative_message(
+                    performative=Performative.PROPOSE,
+                    sender_lane=lane_a,
+                    recipient_lane=lane_b,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    topic=topic,
+                    body=opening,
+                    refs=contested_refs,
+                    negotiation_id=exchange.id,
+                )
+                await deliver(opener)
+                exchange.add_move(
+                    lane_id=lane_a,
+                    performative=Performative.PROPOSE,
+                    summary=opening[:200],
+                    refs=contested_refs,
+                    message_id=opener.id,
+                )
+                await notify()
 
-            previous = Performative.PROPOSE
-            current_lane = lane_b
-            last_message = opener
-            turns = 1
+                previous = Performative.PROPOSE
+                current_lane = lane_b
+                last_message = opener
+                turns = 1
 
             async def escalate_and_finish(reason: str) -> NegotiationResult:
                 # Every escalation funnels through here (item 138): the model
@@ -173,7 +220,14 @@ class NegotiationDriver:
                 # that died quietly between two lanes is how a third teammate
                 # first learns of the conflict as a merge failure a day later.
                 exchange.escalate(reason=reason)
+                await notify()
                 if escalate is not None:
+                    positions: dict[str, list[str]] = {lane_a: [], lane_b: []}
+                    for move in exchange.moves:
+                        if move.lane_id in positions:
+                            positions[move.lane_id].append(
+                                f"{move.performative}: {move.summary}"[:400]
+                            )
                     await escalate(
                         build_performative_message(
                             performative=Performative.INFORM,
@@ -190,6 +244,7 @@ class NegotiationDriver:
                                 "openburrow:negotiationId": exchange.id,
                                 "openburrow:escalationReason": reason,
                                 "openburrow:lanes": [lane_a, lane_b],
+                                "openburrow:positions": positions,
                             },
                         )
                     )
@@ -243,12 +298,15 @@ class NegotiationDriver:
                 turns += 1
 
                 # --- terminal moves ----------------------------------------
+                await notify()
+
                 if reply.performative == Performative.ACCEPT:
                     exchange.resolve(
                         NegotiationOutcome.AGREED,
                         by=current_lane,
                         collision_avoided=True,
                     )
+                    await notify()
                     return await self._finish(
                         exchange,
                         agreed=True,
@@ -258,6 +316,7 @@ class NegotiationDriver:
 
                 if reply.performative == Performative.WITHDRAW:
                     exchange.resolve(NegotiationOutcome.ABANDONED, by=current_lane)
+                    await notify()
                     return await self._finish(exchange, agreed=False, escalated=False)
 
                 if reply.performative == Performative.REJECT and turns >= self.escalate_after:
@@ -274,6 +333,35 @@ class NegotiationDriver:
             return await escalate_and_finish(
                 f"exchange cap of {self.max_exchanges} reached without agreement",
             )
+
+    async def resume(
+        self,
+        exchange: NegotiationExchange,
+        *,
+        respond: Responder,
+        deliver: Deliverer,
+        escalate: Escalator | None = None,
+        on_update: ExchangePersister | None = None,
+    ) -> NegotiationResult:
+        """Continue a persisted exchange after a daemon restart (item 169)."""
+        return await self.run(
+            session_id=exchange.session_id,
+            thread_id=exchange.session_id,
+            lane_a=exchange.lane_a,
+            lane_b=exchange.lane_b,
+            topic=exchange.topic,
+            description=exchange.description,
+            contested_refs=list(exchange.contested_refs),
+            opening="",
+            respond=respond,
+            deliver=deliver,
+            escalate=escalate,
+            trigger=exchange.trigger,
+            confidence=exchange.predicted_conflict_confidence,
+            task_id=exchange.task_id,
+            exchange=exchange,
+            on_update=on_update,
+        )
 
     # --- helpers -----------------------------------------------------------
     async def _finish(
@@ -326,6 +414,7 @@ class NegotiationDriver:
 __all__ = [
     "Deliverer",
     "Escalator",
+    "ExchangePersister",
     "NegotiationDriver",
     "NegotiationResult",
     "Responder",

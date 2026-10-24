@@ -102,12 +102,27 @@ class BrainStore:
 
     # --- reading -----------------------------------------------------------
     async def list_entries(
-        self, *, active_only: bool = True, path: str | None = None
+        self,
+        *,
+        active_only: bool = True,
+        path: str | None = None,
+        query: str | None = None,
     ) -> list[BrainEntry]:
         async with self.database.session() as session:
-            return await Repository(session).brain_entries(
+            entries = await Repository(session).brain_entries(
                 repo_id=self.repo_id, path=path, active_only=active_only
             )
+        # Item 114: keyword search over title/body/tags (embedding later).
+        needle = (query or "").strip().casefold()
+        if needle:
+            entries = [
+                entry
+                for entry in entries
+                if needle in entry.title.casefold()
+                or needle in entry.body.casefold()
+                or any(needle in str(tag).casefold() for tag in entry.tags)
+            ]
+        return entries
 
     async def get(self, entry_id: str) -> BrainEntry:
         """One entry by id. Raises rather than returning ``None``.

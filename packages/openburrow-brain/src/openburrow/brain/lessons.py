@@ -190,11 +190,23 @@ class LessonStore:
         return lesson
 
     # --- reading -----------------------------------------------------------
-    async def live(self, *, session_id: str) -> list[Lesson]:
+    async def live(self, *, session_id: str, query: str | None = None) -> list[Lesson]:
         async with self.database.session() as session:
-            return await Repository(session).live_lessons(
+            lessons = await Repository(session).live_lessons(
                 session_id=session_id, repo_id=self.repo_id
             )
+        # Item 144: keyword retrieval (embeddings later).
+        needle = (query or "").strip().casefold()
+        if needle:
+            lessons = [
+                lesson
+                for lesson in lessons
+                if needle in lesson.title.casefold()
+                or needle in lesson.body.casefold()
+                or needle in lesson.trigger.casefold()
+                or needle in lesson.remedy.casefold()
+            ]
+        return lessons
 
     async def select_for_injection(
         self, *, session_id: str, budget: int = DEFAULT_INJECTION_BUDGET

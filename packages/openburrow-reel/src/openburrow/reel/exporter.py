@@ -106,18 +106,35 @@ def export(
     }
 
     redacted, report = redact_payload(payload)
+    plan_redacted, plan_report = redact_payload(plan or {})
+    audit_redacted, audit_report = redact_payload(audit or [])
+    metrics_redacted, metrics_report = redact_payload(metrics or {})
+    for extra_report in (plan_report, audit_report, metrics_report):
+        for label, count in extra_report.counts.items():
+            report.counts[label] = report.counts.get(label, 0) + count
+        report.samples.update(extra_report.samples)
 
     _write_json(directory / "reel.json", redacted)
-    _write_json(directory / "plan.json", plan or {})
-    _write_json(directory / "audit.json", audit or [])
-    _write_json(directory / "metrics.json", metrics or {})
+    _write_json(directory / "plan.json", plan_redacted)
+    _write_json(directory / "audit.json", audit_redacted)
+    _write_json(directory / "metrics.json", metrics_redacted)
+    # The timeline is one of the files the viewer and the web app read, so it
+    # must contain the redacted entries too. Writing the original timeline left
+    # raw payload fields in timeline.jsonl after export reported redactions.
+    timeline_entries = redacted.get("timeline") or []
+    timeline_path = directory / "timeline.jsonl"
+    timeline_path.write_text(
+        "\n".join(json.dumps(entry, ensure_ascii=False, default=str) for entry in timeline_entries)
+        + ("\n" if timeline_entries else ""),
+        encoding="utf-8",
+    )
 
     manifest = ReelManifest(
         session_id=recording.session_id,
         session_name=recording.session_name,
         exporter=f"openburrow-reel/{VIEWER_VERSION}",
         cast_files=cast_files,
-        timeline_file=recording.timeline_path.name,
+        timeline_file="timeline.jsonl",
         plan_file="plan.json",
         audit_file="audit.json",
         metrics_file="metrics.json",

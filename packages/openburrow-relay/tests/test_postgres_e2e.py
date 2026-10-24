@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -352,6 +353,9 @@ def _start_relay_process(db_url: str) -> tuple[subprocess.Popen[bytes], str]:
             "OPENBURROW_RELAY_ADMIN_KEY": ADMIN_KEY,
             "OPENBURROW_RELAY_AUTO_SCHEMA": "1",
             "OPENBURROW_RELAY_RETENTION_DAYS": "0",
+            # Every simulated member signs in from 127.0.0.1, so the per-address
+            # auth limit (burst 10) would throttle the load test, not the relay.
+            "OPENBURROW_RELAY_AUTH_BURST": "100",
             "OPENBURROW_RELAY_LOG_LEVEL": "CRITICAL",
             "OPENBURROW_RELAY_LOG_FORMAT": "console",
         }
@@ -425,3 +429,120 @@ def test_relay_load_four_to_ten_members(postgres_url: str) -> None:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+# --------------------------------------------------------------------------
+# Accounts: Clerk sign-in, rooms, email invites, members (fake Clerk issuer)
+# --------------------------------------------------------------------------
+def _fake_clerk() -> tuple[Any, str]:
+    """An RSA key plus its JWKS JSON, standing in for Clerk's signing keys."""
+    import json as _json
+
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jwt.algorithms import RSAAlgorithm
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = _json.loads(RSAAlgorithm.to_jwk(key.public_key()))
+    jwk.update({"kid": "test-kid", "use": "sig", "alg": "RS256"})
+    return key, _json.dumps({"keys": [jwk]})
+
+
+def _session(key: Any, issuer: str, sub: str, email: str, name: str) -> str:
+    import jwt as _jwt
+
+    now = int(time.time())
+    claims = {"sub": sub, "iss": issuer, "iat": now, "exp": now + 60, "email": email, "name": name}
+    return _jwt.encode(claims, key, algorithm="RS256", headers={"kid": "test-kid"})
+
+
+def test_accounts_rooms_invites_and_members(
+    postgres_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jwt import PyJWKClient
+
+    key, jwks = _fake_clerk()
+    issuer = "https://clerk.test"
+    # Serve the JWKS from memory instead of the network.
+    monkeypatch.setattr(PyJWKClient, "fetch_data", lambda _self: __import__("json").loads(jwks))
+    settings = RelaySettings.from_env(
+        {
+            "OPENBURROW_RELAY_JWT_SECRET": TEST_SECRET,
+            "OPENBURROW_RELAY_DB_URL": postgres_url,
+            "OPENBURROW_RELAY_LOG_LEVEL": "CRITICAL",
+            "OPENBURROW_RELAY_LOG_FORMAT": "console",
+            "OPENBURROW_RELAY_AUTO_SCHEMA": "1",
+            "OPENBURROW_RELAY_CLERK_ISSUER": issuer,
+            "OPENBURROW_RELAY_WEB_URL": "https://openburrow.test",
+        }
+    )
+    tag = uuid.uuid4().hex[:8]
+    titan = {
+        "Authorization": "Bearer "
+        + _session(key, issuer, f"u_t{tag}", f"titan{tag}@x.dev", "Titan")
+    }
+    riya = {
+        "Authorization": "Bearer " + _session(key, issuer, f"u_r{tag}", f"riya{tag}@x.dev", "Riya")
+    }
+    eve = {
+        "Authorization": "Bearer " + _session(key, issuer, f"u_e{tag}", f"eve{tag}@x.dev", "Eve")
+    }
+
+    with _client(settings) as http:
+        assert http.get("/me").status_code == 401  # no session
+        room = http.post("/me/rooms", json={"name": "snake"}, headers=titan).json()["room"]
+        assert room["role"] == "owner"
+
+        sent = http.post(
+            f"/me/rooms/{room['id']}/invites", json={"email": f"riya{tag}@x.dev"}, headers=titan
+        ).json()
+        assert sent["url"].startswith("https://openburrow.test/invite/")
+
+        # The wrong account cannot accept, and does not burn the single use.
+        wrong = http.post("/me/invites/accept", json={"invite": sent["token"]}, headers=eve)
+        assert wrong.status_code == 401, wrong.text
+        assert "different email" in wrong.text
+        ok = http.post("/me/invites/accept", json={"invite": sent["token"]}, headers=riya)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["room"]["role"] == "maintainer"
+
+        # Riya sees the room; a maintainer cannot invite or change roles.
+        assert [r["id"] for r in http.get("/me", headers=riya).json()["rooms"]] == [room["id"]]
+        assert (
+            http.post(f"/me/rooms/{room['id']}/invites", json={}, headers=riya).status_code == 403
+        )
+
+        members = http.get(f"/me/rooms/{room['id']}/members", headers=titan).json()["members"]
+        by_name = {m["name"]: m for m in members}
+        assert set(by_name) == {"Titan", "Riya"}
+
+        # The last owner cannot be demoted or removed.
+        demote = http.patch(
+            f"/me/rooms/{room['id']}/members/{by_name['Titan']['id']}",
+            json={"role": "viewer"},
+            headers=titan,
+        )
+        assert demote.status_code == 403
+
+        # A room token from a session works on the bus like an invite's would.
+        rt = http.post(f"/me/rooms/{room['id']}/token", headers=riya).json()
+        assert (
+            http.get(
+                f"/rooms/{room['id']}", headers={"Authorization": f"Bearer {rt['token']}"}
+            ).status_code
+            == 200
+        )
+
+        # `burrow login`: a CLI token works like a session, and logout kills it.
+        cli = http.post("/me/cli-token", headers=titan).json()["token"]
+        cli_h = {"Authorization": f"Bearer {cli}"}
+        assert http.get("/me", headers=cli_h).json()["user"]["name"] == "Titan"
+        # A CLI token is not a room token, and a room token is not a CLI token.
+        assert http.get(f"/rooms/{room['id']}", headers=cli_h).status_code == 401
+        time.sleep(1.1)  # revocation compares whole seconds
+        assert http.post("/me/logout", headers=cli_h).status_code == 200
+        assert http.get("/me", headers=cli_h).status_code == 401
+
+        # Removal takes effect at once for account routes.
+        gone = http.delete(f"/me/rooms/{room['id']}/members/{by_name['Riya']['id']}", headers=titan)
+        assert gone.status_code == 200
+        assert http.get(f"/me/rooms/{room['id']}/members", headers=riya).status_code == 403

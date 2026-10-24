@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse
 
 from openburrow.core.logging import configure_logging, get_logger
 from openburrow.core.version import __version__
+from openburrow.relay.accounts import router as accounts_router
 from openburrow.relay.config import RelaySettings
 from openburrow.relay.errors import RateLimitedError, RelayError
 from openburrow.relay.metrics import METRICS, RelayMetrics
@@ -123,7 +124,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(resolved.allowed_origins),
             allow_credentials=True,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "X-Admin-Key"],
             max_age=600,
         )
@@ -131,6 +132,7 @@ def create_app(
     _install_middleware(app)
     _install_error_handlers(app)
     app.include_router(router)
+    app.include_router(accounts_router)
     return app
 
 

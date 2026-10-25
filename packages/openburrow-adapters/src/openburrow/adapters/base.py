@@ -29,6 +29,7 @@ layer spot-checks that declaration against observed behaviour.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import signal
@@ -116,6 +117,25 @@ def _pty_write(pty: Any, text: str) -> None:
         pty.write(text)
     else:
         pty.write(text.encode("utf-8"))
+
+
+#: Pause between typing a prompt and pressing Enter. Long enough for a TUI's
+#: paste detection to close the paste; a guess, not a measured minimum.
+_SUBMIT_DELAY_S = 0.3
+
+
+async def _pty_submit(pty: Any, text: str) -> None:
+    """Type ``text`` into a PTY, then press Enter as a separate keystroke.
+
+    One write of ``text + "\\r"`` works for a ``readline()`` child, but full-screen
+    TUIs (Claude Code, OpenCode) see a multi-byte burst as a *paste* and fold
+    the CR into the text box as a newline, so the prompt sat there until a
+    human pressed Enter. A lone CR after a pause reads as a real keypress to
+    both kinds of child, so there is no reason to branch per harness.
+    """
+    _pty_write(pty, text)
+    await asyncio.sleep(_SUBMIT_DELAY_S)
+    _pty_write(pty, "\r")
 
 
 #: Terminal control sequences: CSI, OSC, and two-character escapes.
@@ -277,6 +297,36 @@ class _ChunkAssembler:
         return [remainder] if remainder.strip() else []
 
 
+#: 16 MiB: comfortably above the largest single stream-json frame seen.
+STREAM_LINE_LIMIT = 16 * 1024 * 1024
+#: How much of a dead harness's stderr a crash report carries.
+STDERR_TAIL_LINES = 20
+
+#: Non-secret variables a Windows process expects from its parent. Passed only
+#: on Windows; POSIX lanes keep the minimal PATH/HOME/TERM slice.
+WINDOWS_PLUMBING_ENV: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
+
+
 @dataclass(slots=True)
 class HarnessOutput:
     """One chunk of interpreted harness output.
@@ -353,6 +403,12 @@ class HarnessAdapter(ABC):
     binary: str = ""
     #: Env var that overrides the binary path.
     binary_env: str = ""
+    #: Base port an adapter's harness listens on when it runs its own localhost
+    #: server (``opencode serve``). Non-zero tells the daemon to allocate a free
+    #: port from this base *before* the spawn spec is built, and record it in the
+    #: lane's ``lane_port`` metadata, so the gated argv carries the final number
+    #: and two lanes can never be handed the same port.
+    own_server_port_base: int = 0
     #: URL of the harness's own docs, surfaced in error hints.
     docs_url: str = ""
     #: Credential environment variables this harness understands.
@@ -369,9 +425,18 @@ class HarnessAdapter(ABC):
         self.lane = lane
         self.process: asyncio.subprocess.Process | None = None
         self._pty: Any = None
+        #: Last lines the harness wrote to stderr (pipe transport only). Kept so a
+        #: crash reports *why* -- "exited with code 1" alone sent people hunting
+        #: in the wrong place when the reason was one line on stderr.
+        self.stderr_tail: list[str] = []
+        self._stderr_task: asyncio.Task[None] | None = None
         self._started_at: float = 0.0
         self._output_buffer: list[HarnessOutput] = []
         self._buffer_limit = max(16, settings.adapter_output_buffer_kb // 4)
+        #: Set only for a lane attached to a user's terminal pane (see attach()).
+        self._inbox: list[str] | None = None
+        self.attached_spec: SpawnSpec | None = None
+        self._attached_seen: float = 0.0
 
     # --- declaration -------------------------------------------------------
     @property
@@ -456,6 +521,16 @@ class HarnessAdapter(ABC):
             "OPENBURROW_HARNESS": self.name,
             "OPENBURROW_ROLE": str(lane.role),
         }
+        if self._is_windows():
+            # Windows plumbing is not optional. Claude Code (a Bun binary) exits 1
+            # at once without SystemRoot -- "Bun needs this set in order for network
+            # requests to work" -- and most runtimes need the rest to find config
+            # (APPDATA, USERPROFILE), temp space (TEMP) or a shell (COMSPEC).
+            # None of these are credentials, so they do not weaken the grant model.
+            for key in WINDOWS_PLUMBING_ENV:
+                value = os.environ.get(key)
+                if value is not None:
+                    env[key] = value
         for key in lane.env_passthrough:
             value = os.environ.get(key)
             if value is not None:
@@ -534,6 +609,17 @@ class HarnessAdapter(ABC):
         )
         return spec
 
+    async def prepare_room(self, lane: Lane) -> None:
+        """Write any harness-specific room/MCP config before spawn.
+
+        Called from :meth:`start` after the spawn spec has been built and gated,
+        immediately before the process starts. Kept separate from
+        ``build_spawn_spec`` so the builder stays pure (AGENTS.md rule 5) while
+        the actual files land at a point where the policy gate has seen the
+        same command the process will run.
+        """
+        return
+
     def prepare_spawn_spec(self, lane: Lane) -> SpawnSpec:
         """Build the spawn plan and apply credential enforcement to it.
 
@@ -569,6 +655,8 @@ class HarnessAdapter(ABC):
         # receive, not the builder's unenforced draft.
         spec = self.enforce_env_passthrough(spec, lane)
 
+        await self.prepare_room(lane)
+
         if not self._binary_exists(spec.command[0]):
             raise HarnessNotFoundError(
                 f"harness binary not found: {spec.command[0]}",
@@ -583,6 +671,16 @@ class HarnessAdapter(ABC):
                 ),
                 context={"adapter": self.name, "command": spec.command},
             )
+
+        # Launch what the existence check found. On Windows, CreateProcess does
+        # not apply PATHEXT, so a bare "opencode" misses npm's opencode.cmd shim
+        # (WinError 2) even though shutil.which -- and `adapters health` -- see it.
+        if not (Path(spec.command[0]).is_absolute() or os.sep in spec.command[0]):
+            import shutil
+
+            resolved = shutil.which(spec.command[0], path=spec.env.get("PATH"))
+            if resolved:
+                spec.command[0] = resolved
 
         spec.cwd.mkdir(parents=True, exist_ok=True)
         log.info(
@@ -631,7 +729,24 @@ class HarnessAdapter(ABC):
             stdin=asyncio.subprocess.PIPE if spec.stdin_pipe else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # asyncio's default 64 KiB line limit breaks JSONL harnesses: one
+            # stream-json frame carrying a file read or tool result exceeds it,
+            # and readline() then raises instead of returning the frame.
+            limit=STREAM_LINE_LIMIT,
         )
+        # stderr was piped and never read: the reason a harness died was lost,
+        # and a chatty child could block once the pipe buffer filled.
+        self.stderr_tail = []
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self.process))
+
+    async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
+        if process.stderr is None:
+            return
+        with contextlib.suppress(Exception):
+            while line := await process.stderr.readline():
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self.stderr_tail = [*self.stderr_tail, text][-STDERR_TAIL_LINES:]
 
     async def _start_with_pty(self, spec: SpawnSpec) -> None:
         """Spawn under a PTY so interactive harnesses behave as if run by hand.
@@ -835,9 +950,42 @@ class HarnessAdapter(ABC):
             return Path(binary).exists()
         return shutil.which(binary) is not None
 
+    # --- attached panes ---------------------------------------------------
+    #: A pane that has not polled for this long is treated as closed. Panes poll
+    #: every second, so this only trips when the terminal is really gone.
+    ATTACHED_STALE_S = 15.0
+
+    async def attach(self, lane: Lane, spec: SpawnSpec) -> None:
+        """Adopt a harness the user runs in their own terminal pane (``burrow``).
+
+        The daemon builds and gates the spec but does not spawn it: the pane
+        does, so the agent's own TUI is on the user's screen and they drive it
+        as usual. Messages for the lane queue here, and the pane types them into
+        the agent's input box when it is idle, like tmux ``send-keys``.
+        Rejected: the daemon owning the PTY and streaming the screen out, which
+        adds a second terminal protocol for the same keystrokes.
+        """
+        self.lane = lane
+        await self.prepare_room(lane)
+        self._inbox = []
+        self.attached_spec = spec
+        self._attached_seen = self._started_at = time.time()
+        lane.command = spec.command
+        lane.status = LaneStatus.IDLE
+
+    def drain_inbox(self) -> list[str]:
+        """Hand queued messages to the pane. Polling doubles as its heartbeat."""
+        if self._inbox is None:
+            raise AdapterError(f"lane {getattr(self.lane, 'id', '')} is not attached to a pane")
+        self._attached_seen = time.time()
+        queued, self._inbox = self._inbox, []
+        return queued
+
     # --- liveness ----------------------------------------------------------
     @property
     def is_running(self) -> bool:
+        if self._inbox is not None:
+            return time.time() - self._attached_seen < self.ATTACHED_STALE_S
         if self._pty is not None:
             return bool(self._pty.isalive())
         if self.process is None:
@@ -869,11 +1017,58 @@ class HarnessAdapter(ABC):
         }
 
     async def healthcheck(self) -> tuple[bool, str]:
-        """Cheap pre-flight check used by ``burrow doctor`` and on lane start."""
+        """Cheap pre-flight check used by ``burrow doctor`` and on lane start.
+
+        Honours ``adapter_version_pin`` (item 25): when a pin is set as
+        ``"name==version"`` or ``"name=version"`` and names this adapter, the
+        binary's ``--version`` output must contain the pinned version. No pin
+        means the cheap PATH check only.
+        """
         binary = self.resolve_binary()
         if not self._binary_exists(binary):
             return False, f"{binary!r} not found on PATH"
-        return True, f"{binary!r} resolved"
+        pin = self._pinned_version()
+        if pin is None:
+            return True, f"{binary!r} resolved"
+        if pin == "":
+            return True, f"{binary!r} resolved (version pin declared without a version)"
+        import asyncio as _asyncio
+
+        try:
+            proc = await _asyncio.create_subprocess_exec(
+                binary,
+                "--version",
+                stdout=_asyncio.subprocess.PIPE,
+                stderr=_asyncio.subprocess.STDOUT,
+            )
+            out, _ = await _asyncio.wait_for(proc.communicate(), timeout=10)
+            version_text = out.decode("utf-8", "replace").strip()
+        except Exception as exc:  # binary exists but cannot report a version
+            return False, f"version pin set to {pin!r}, but --version failed: {exc}"
+        if pin in version_text:
+            return True, f"{binary!r} matches pinned version {pin}"
+        return (
+            False,
+            f"version mismatch: pinned {pin!r}, binary reports {version_text[:80]!r}",
+        )
+
+    def _pinned_version(self) -> str | None:
+        """Return the version pinned for this adapter, or None when unpinned."""
+        raw = str(getattr(self.settings, "adapter_version_pin", "") or "").strip()
+        if not raw:
+            return None
+        for chunk in raw.split(","):
+            part = chunk.strip()
+            if not part:
+                continue
+            sep = "==" if "==" in part else ("=" if "=" in part else "")
+            if not sep:
+                continue
+            name, _, version = part.partition(sep)
+            for alias in (self.name, getattr(type(self), "name", "")):
+                if alias and name.strip().lower() == str(alias).lower():
+                    return version.strip()
+        return None
 
     # --- interaction -------------------------------------------------------
     @abstractmethod
@@ -903,6 +1098,9 @@ class HarnessAdapter(ABC):
         rendered = self.render_injection(message)
         if not rendered.strip():
             return False
+        if self._inbox is not None:
+            self._inbox.append(rendered)
+            return True
         try:
             await self.send_prompt(self.lane, rendered)  # type: ignore[arg-type]
             return True
@@ -972,7 +1170,12 @@ class HarnessAdapter(ABC):
         unattributed instruction — and the attribution is also what makes the
         poisoned-message test (item 206) meaningful.
         """
-        origin = message.sender_harness or message.sender_lane or "another agent"
+        named = str((message.payload or {}).get("openburrow:sender_name") or "")
+        origin = (
+            f"{named} ({message.sender_harness})"
+            if named and message.sender_harness
+            else named or message.sender_harness or message.sender_lane or "another agent"
+        )
         header = f"[OpenBurrow · from {origin}"
         if message.intent and str(message.intent) != "inform":
             header += f" · {message.intent}"
@@ -1029,6 +1232,11 @@ class HarnessAdapter(ABC):
         the grace period, but a wedged one must not hold the daemon open. The
         timeout is enforced, not hoped for.
         """
+        if self._inbox is not None:
+            # The pane owns the process; the user closes it. Going stale here
+            # is what tells the pane (and the room) this lane has left.
+            self._attached_seen = 0.0
+            return
         if not self.is_running:
             return
 

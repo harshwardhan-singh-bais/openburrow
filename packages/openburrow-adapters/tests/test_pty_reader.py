@@ -51,6 +51,11 @@ class ClaudePtyProbe(ClaudeCodeAdapter):
     base_args: tuple[str, ...] = ("-u", str(STUB))
     structured_args = ()
 
+    def _streaming(self) -> bool:
+        # The real adapter now streams over pipes; this probe exists to test
+        # the PTY transport with Claude's frame mapping, so keep it on a PTY.
+        return False
+
 
 def make_adapter(lane: Lane, *extra: str) -> GenericCliAdapter:
     adapter = ClaudePtyProbe(Settings(), lane=lane)

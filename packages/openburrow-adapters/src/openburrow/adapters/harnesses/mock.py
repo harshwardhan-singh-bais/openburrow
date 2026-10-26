@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -31,6 +32,16 @@ from openburrow.core.logging import get_logger
 from openburrow.core.models import A2ATask, BusMessage, Lane, TaskArtifact
 
 log = get_logger(__name__)
+
+
+def _words(text: str) -> set[str]:
+    """Alphanumeric words in *text*.
+
+    Used instead of substring membership for prompt keywords: "change"
+    contains "hang", so a lane asked to "apply the change" used to sit in the
+    hang script forever and never emit its plan (found by item 253's chaos test).
+    """
+    return set(re.findall(r"[a-z0-9]+", text))
 
 
 class MockAdapter(HarnessAdapter):
@@ -145,9 +156,12 @@ class MockAdapter(HarnessAdapter):
             return [self._parse_script_line(line) for line in self.script]
 
         lowered = prompt.lower()
-        if "hang" in lowered:
+        # Word boundaries, not substring membership: "change" contains "hang",
+        # so a lane asked to "apply the change" used to sit in the hang script
+        # forever and never emit its plan (found by item 253's chaos test).
+        if "hang" in _words(lowered):
             return [HarnessOutput(kind="status", text="working", structured=True)]
-        if "crash" in lowered:
+        if "crash" in _words(lowered):
             self._started = False
             return [HarnessOutput(kind="error", text="simulated crash", terminal=True)]
         if "rate limit" in lowered or "ratelimit" in lowered:

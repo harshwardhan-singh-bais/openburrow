@@ -41,6 +41,7 @@ from openburrow.adapters.harnesses.gemini import GeminiAdapter
 from openburrow.adapters.harnesses.goose import GooseAdapter
 from openburrow.adapters.harnesses.mock import MockAdapter
 from openburrow.adapters.harnesses.opencode import OpenCodeAdapter
+from openburrow.adapters.harnesses.openhands import OpenHandsAdapter
 from openburrow.adapters.harnesses.vscode import VSCodeAdapter
 from openburrow.core.config.settings import Settings
 from openburrow.core.models import BusMessage, Performative
@@ -57,6 +58,7 @@ ALL_ADAPTERS: tuple[type, ...] = (
     GeminiAdapter,
     AiderAdapter,
     GooseAdapter,
+    OpenHandsAdapter,
     MockAdapter,
     CustomScriptAdapter,
     VSCodeAdapter,

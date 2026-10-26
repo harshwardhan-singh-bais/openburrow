@@ -55,7 +55,7 @@ from openburrow.adapters.base import (
     HarnessOutput,
     SpawnSpec,
     _as_text,
-    _pty_write,
+    _pty_submit,
     _strip_ansi,
 )
 from openburrow.core.config.settings import Settings
@@ -297,7 +297,13 @@ class GenericCliAdapter(HarnessAdapter):
         worktree = Path(lane.worktree_path) if lane.worktree_path else Path.cwd()
         command = [self.resolve_binary(), *self.base_args]
 
-        if self.has_structured_mode and self.settings.adapter_structured_output != "never":
+        # An attached lane is the agent's own TUI in the user's terminal, so no
+        # headless/structured flags.
+        if (
+            self.has_structured_mode
+            and self.settings.adapter_structured_output != "never"
+            and not lane.metadata.get("attached")
+        ):
             command.extend(self.structured_args)
 
         # Per-lane extra args come from the lane template in openburrow.yaml.
@@ -365,7 +371,7 @@ class GenericCliAdapter(HarnessAdapter):
         self._pending_prompt = prompt
 
         if self._pty is not None:
-            _pty_write(self._pty, prompt + "\r")
+            await _pty_submit(self._pty, prompt)
             return
         if self.process is not None and self.process.stdin is not None:
             payload = (prompt + "\n").encode("utf-8")

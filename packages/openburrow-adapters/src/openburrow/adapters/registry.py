@@ -50,6 +50,15 @@ _BUILTIN_MODULES: dict[str, str] = {
     "vscode": "openburrow.adapters.harnesses.vscode:VSCodeAdapter",
     "aider": "openburrow.adapters.harnesses.aider:AiderAdapter",
     "goose": "openburrow.adapters.harnesses.goose:GooseAdapter",
+    "openhands": "openburrow.adapters.harnesses.openhands:OpenHandsAdapter",
+    "cursor-agent": "openburrow.adapters.harnesses.cursor_agent:CursorAgentAdapter",
+    "copilot": "openburrow.adapters.harnesses.copilot:CopilotAdapter",
+    "amp": "openburrow.adapters.harnesses.amp:AmpAdapter",
+    "qwen": "openburrow.adapters.harnesses.qwen:QwenCodeAdapter",
+    "kilo": "openburrow.adapters.harnesses.kilo:KiloAdapter",
+    "kiro": "openburrow.adapters.harnesses.kiro:KiroAdapter",
+    "cline": "openburrow.adapters.harnesses.cline:ClineAdapter",
+    "ide": "openburrow.adapters.harnesses.ide:IdeAdapter",
     "mock": "openburrow.adapters.harnesses.mock:MockAdapter",
     "custom": "openburrow.adapters.harnesses.custom:CustomScriptAdapter",
 }
@@ -65,6 +74,16 @@ _ALIASES: dict[str, str] = {
     "vscode": "vscode",
     "vs-code": "vscode",
     "script": "custom",
+    "open-hands": "openhands",
+    "cursor": "cursor-agent",
+    "copilot-cli": "copilot",
+    "github-copilot": "copilot",
+    "ampcode": "amp",
+    "qwen-code": "qwen",
+    "kilocode": "kilo",
+    "kilo-code": "kilo",
+    "kiro-cli": "kiro",
+    "cline-cli": "cline",
 }
 
 

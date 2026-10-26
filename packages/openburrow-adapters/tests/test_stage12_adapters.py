@@ -297,14 +297,14 @@ class TestCustomAdapter:
         assert lane.tokens_out == 48
 
     async def test_a_pty_prompt_is_submitted_with_cr(self) -> None:
-        """A PTY submits on CR. LF delivers text without ever pressing Enter."""
+        """A PTY submits on CR, sent alone: one burst reads as a paste to a TUI."""
         lane = make_lane("custom")
         adapter = CustomScriptAdapter(Settings(), lane=lane)
         adapter._pty = _FakePty()
 
         await adapter.send_prompt(lane, "hello")
 
-        assert adapter._pty.written == [b"hello\r"]
+        assert adapter._pty.written == [b"hello", b"\r"]
 
     async def test_a_pipe_prompt_is_submitted_with_lf(self) -> None:
         """No terminal, so nothing translates anything: a pipe wants LF."""

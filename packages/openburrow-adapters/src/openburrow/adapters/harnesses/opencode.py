@@ -32,7 +32,7 @@ from openburrow.adapters.base import (
     HarnessAdapter,
     HarnessOutput,
     SpawnSpec,
-    _pty_write,
+    _pty_submit,
     _strip_ansi,
 )
 from openburrow.adapters.harnesses.generic import (
@@ -51,6 +51,11 @@ log = get_logger(__name__)
 
 #: How long to wait for the headless server to accept connections.
 SERVER_BOOT_TIMEOUT_S = 20.0
+
+#: Size of the deterministic fallback port space used when no daemon-assigned
+#: port is present. The daemon path does not depend on this — it allocates and
+#: reserves a free port — this is only for an adapter constructed directly.
+_FALLBACK_PORT_RANGE = 10_000
 
 
 def _info_dict(item: Any) -> dict[str, Any]:
@@ -88,6 +93,10 @@ class OpenCodeAdapter(HarnessAdapter):
     def __init__(self, settings: Settings, *, lane: Lane | None = None) -> None:
         super().__init__(settings, lane=lane)
         self.server_url = settings.opencode_server_url.rstrip("/")
+        #: Read by the daemon before the spawn spec is built: it allocates this
+        #: lane's real port from here and records it in lane.metadata, so two
+        #: lanes can never be handed the same port.
+        self.own_server_port_base = self._configured_port_base()
         self._client: httpx.AsyncClient | None = None
         self._server_mode = False
         self._session_id: str = ""
@@ -151,6 +160,11 @@ class OpenCodeAdapter(HarnessAdapter):
         if self.settings.opencode_api_key:
             env["OPENCODE_API_KEY"] = self.settings.opencode_api_key
 
+        if lane.metadata.get("attached"):
+            # The user's pane runs OpenCode's own TUI, which reads the room's MCP
+            # server from opencode.json in its folder (written by prepare_room).
+            return SpawnSpec(command=[self.resolve_binary()], cwd=worktree, env=env, use_pty=False)
+
         port = self._server_port_for(lane)
         command = [self.resolve_binary(), "serve", "--port", str(port), "--hostname", "127.0.0.1"]
         if self.settings.opencode_config_dir:
@@ -158,49 +172,73 @@ class OpenCodeAdapter(HarnessAdapter):
 
         return SpawnSpec(command=command, cwd=worktree, env=env, use_pty=False, stdin_pipe=False)
 
-    def _server_port_for(self, lane: Lane) -> int:
-        """Derive a stable port per lane from the configured base URL.
-
-        Stable rather than ephemeral so a restarted lane reclaims its port and
-        in-flight HTTP clients reconnect without rediscovery.
-
-        The derivation used ``abs(hash(lane.id)) % 100``, which is **not stable
-        across processes**: CPython randomises ``hash()`` for ``str`` and
-        ``bytes`` per interpreter (PEP 456 / ``PYTHONHASHSEED``), so the same
-        lane got a different port on every daemon restart. The docstring above
-        was therefore false, and the failure it was written to prevent — clients
-        reconnecting to a port nobody is listening on — was the failure it
-        caused.
-
-        ``blake2b`` over the lane id gives the same number in every process, for
-        the same reason :attr:`~openburrow.core.models.base.BurrowModel.content_hash`
-        uses it: a hash that is stable across runs is a different tool from one
-        that is stable only within a run.
-        """
+    def _configured_port_base(self) -> int:
         base = self.server_url
         try:
-            configured = int(base.rsplit(":", 1)[-1].split("/")[0])
+            return int(base.rsplit(":", 1)[-1].split("/")[0])
         except (ValueError, IndexError):
-            configured = 4096
-        digest = hashlib.blake2b(lane.id.encode("utf-8"), digest_size=2).digest()
-        return configured + int.from_bytes(digest, "big") % 100
+            return 4096
+
+    def _server_port_for(self, lane: Lane) -> int:
+        """This lane's OpenCode server port.
+
+        The daemon allocates a free port and records it in
+        ``lane.metadata["lane_port"]`` before the spawn spec is built; that
+        assigned value is the answer whenever it exists, because probing and
+        reserving at allocation time is what guarantees two lanes cannot share a
+        port. The derivation below is only the fallback for an adapter used
+        directly (a unit test, a resumed lane built outside the daemon).
+
+        The fallback used to be ``base + blake2b(lane.id, digest_size=2) % 100``
+        — a 100-port space in which two of a room's lanes *can* collide, and the
+        plan calls for lanes that never share a port. The space is now 10,000
+        ports with a 4-byte digest. It is still a hash, because the fallback has
+        to be deterministic across processes (a restarted lane reclaims its
+        port), and a wider deterministic space is the honest limit of a pure
+        function. The daemon path does not rely on luck: it allocates.
+        """
+        assigned = (getattr(lane, "metadata", None) or {}).get("lane_port")
+        if assigned:
+            try:
+                return int(assigned)
+            except (TypeError, ValueError):
+                log.warning("opencode.bad_lane_port", lane_id=lane.id, value=str(assigned))
+        digest = hashlib.blake2b(lane.id.encode("utf-8"), digest_size=4).digest()
+        return self.own_server_port_base + 1 + int.from_bytes(digest, "big") % _FALLBACK_PORT_RANGE
 
     # --- lifecycle ---------------------------------------------------------
+    def lane_server_url(self, lane: Lane) -> str:
+        """Where *this lane's* server listens: the spawn's ``--port``.
+
+        Probing ``server_url`` (the configured base port) instead never reached
+        the per-lane server, so every OpenCode lane timed out, fell back to a
+        PTY it did not have, and refused every prompt.
+        """
+        scheme_host = self.server_url.rsplit(":", 1)[0]
+        return f"{scheme_host}:{self._server_port_for(lane)}"
+
+    async def prepare_room(self, lane: Lane) -> None:
+        from openburrow.adapters.room import write_opencode_room_config
+
+        await super().prepare_room(lane)
+        write_opencode_room_config(lane)
+
     async def start(self, lane: Lane, *, spec: SpawnSpec | None = None) -> None:
         await super().start(lane, spec=spec)
-        self._server_mode = await self._await_server()
+        url = self.lane_server_url(lane)
+        self._server_mode = await self._await_server(url)
         if self._server_mode:
-            self._client = httpx.AsyncClient(base_url=self.server_url, timeout=30.0)
+            self._client = httpx.AsyncClient(base_url=url, timeout=30.0)
             await self._create_session(lane)
         else:
             log.warning(
                 "opencode.server_unavailable",
                 lane_id=lane.id,
-                url=self.server_url,
+                url=url,
                 hint="Falling back to PTY mode; structured output will be unavailable.",
             )
 
-    async def _await_server(self, timeout: float = SERVER_BOOT_TIMEOUT_S) -> bool:
+    async def _await_server(self, url: str, timeout: float = SERVER_BOOT_TIMEOUT_S) -> bool:
         """Poll the server's health endpoint until it answers or we give up."""
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
@@ -208,7 +246,7 @@ class OpenCodeAdapter(HarnessAdapter):
                 return False
             try:
                 async with httpx.AsyncClient(timeout=1.0) as probe:
-                    response = await probe.get(f"{self.server_url}/app")
+                    response = await probe.get(f"{url}/app")
                     if response.status_code < 500:
                         return True
             except httpx.HTTPError:
@@ -262,7 +300,7 @@ class OpenCodeAdapter(HarnessAdapter):
 
         # PTY fallback: submit the line the way a terminal does.
         if self._pty is not None:
-            _pty_write(self._pty, prompt + "\r")
+            await _pty_submit(self._pty, prompt)
             return
         raise AdapterError("OpenCode is not running and has no PTY to write to")
 
@@ -283,7 +321,13 @@ class OpenCodeAdapter(HarnessAdapter):
     async def _read_server_output(self, poll_interval: float = 0.5) -> AsyncIterator[HarnessOutput]:
         if self._client is None or not self._session_id:
             return
-        seen: set[str] = set()
+        # OpenCode creates the assistant message immediately with an empty
+        # ``parts`` list and fills parts as the model runs. Marking the message
+        # id "seen" on that first empty poll meant the real text — arriving
+        # under the same id on a later poll — was skipped forever, which is
+        # exactly why a lane received the prompt and never replied. Track a
+        # content signature instead and only remember it once it produced output.
+        seen: dict[str, str] = {}
         while self.is_running:
             try:
                 response = await self._client.get(f"/session/{self._session_id}/message")
@@ -295,13 +339,19 @@ class OpenCodeAdapter(HarnessAdapter):
                         continue
                     info = _info_dict(item)
                     message_id = str(item.get("id") or info.get("id") or "")
-                    if not message_id or message_id in seen:
+                    if not message_id:
                         continue
-                    seen.add(message_id)
                     output = self._interpret_server_message(item)
-                    if output is not None:
-                        self.buffer_output(output)
-                        yield output
+                    if output is None:
+                        continue
+                    signature = (
+                        f"{len(output.text)}:{output.text[-64:]}:{output.kind}:{output.terminal}"
+                    )
+                    if seen.get(message_id) == signature:
+                        continue
+                    seen[message_id] = signature
+                    self.buffer_output(output)
+                    yield output
             except httpx.HTTPError:
                 pass
             await asyncio.sleep(poll_interval)
@@ -366,14 +416,27 @@ class OpenCodeAdapter(HarnessAdapter):
                 cost_usd=cost,
             )
 
-        completed = bool(item.get("completed") or info.get("completed"))
+        time_info = info.get("time") if isinstance(info.get("time"), dict) else {}
+        completed = bool(
+            item.get("completed")
+            or info.get("completed")
+            or info.get("finish")
+            or (time_info or {}).get("completed")
+        )
+        text = "\n".join(text for text in texts if text)
+        # OpenCode's list endpoint returns whole messages, not token deltas. An
+        # assistant message with prose is therefore a finished answer; without
+        # that fallback the message stayed non-terminal when OpenCode omitted
+        # its finish marker and the task never settled.
+        if kind in {"text", "diff"} and text:
+            completed = True
         return HarnessOutput(
             kind=kind,
-            text="\n".join(text for text in texts if text),
+            text=text,
             structured=True,
             terminal=completed,
             artifacts=artifacts,
-            data={"role": role, "usage": usage or {}},
+            data={"role": role, "usage": usage or {}, "message_id": info.get("id")},
         )
 
     async def _read_pty_output(self) -> AsyncIterator[HarnessOutput]:

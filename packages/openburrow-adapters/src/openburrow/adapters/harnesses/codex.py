@@ -22,6 +22,7 @@ against a real ``codex --json`` run before trusting the field names.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any, ClassVar
@@ -98,7 +99,37 @@ class CodexAdapter(GenericCliAdapter):
             spec.command.extend(["--sandbox", self.settings.codex_sandbox])
         if self.settings.codex_approval_policy:
             spec.command.extend(["--ask-for-approval", self.settings.codex_approval_policy])
+        from openburrow.adapters.room import mcp_server_spec, room_config_dir
+
+        if lane.metadata.get("attached"):
+            # In the user's own pane Codex must keep their CODEX_HOME (that is
+            # where their login lives), so the room server goes in as -c
+            # overrides instead of a per-lane config file.
+            server = mcp_server_spec(lane)
+            env = ", ".join(f"{k} = {json.dumps(v)}" for k, v in server["env"].items())
+            spec.command.extend(
+                [
+                    "-c",
+                    f"mcp_servers.burrow.command={json.dumps(server['command'])}",
+                    "-c",
+                    f"mcp_servers.burrow.args={json.dumps(server['args'])}",
+                    "-c",
+                    f"mcp_servers.burrow.env={{ {env} }}",
+                ]
+            )
+            return spec
+
+        # A per-lane CODEX_HOME keeps five Codex lanes from sharing one MCP
+        # config. The directory is only created in prepare_room(), keeping this
+        # builder pure.
+        spec.env["CODEX_HOME"] = str(room_config_dir(lane) / "codex-home")
         return spec
+
+    async def prepare_room(self, lane: Lane) -> None:
+        from openburrow.adapters.room import write_codex_room_config
+
+        await super().prepare_room(lane)
+        write_codex_room_config(lane)
 
     #: Credentials this harness understands. A lane gets one only by granting it
     #: in its template's ``env_passthrough``.

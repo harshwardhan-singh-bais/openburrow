@@ -104,5 +104,11 @@ class GeminiAdapter(GenericCliAdapter):
         "GOOGLE_APPLICATION_CREDENTIALS",
     )
 
+    async def prepare_room(self, lane: object) -> None:
+        from openburrow.adapters.room import write_gemini_room_config
+
+        await super().prepare_room(lane)  # type: ignore[arg-type]
+        write_gemini_room_config(lane)
+
 
 __all__ = ["GeminiAdapter"]

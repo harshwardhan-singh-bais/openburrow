@@ -76,6 +76,12 @@ services:
       OPENBURROW_RELAY_PORT: "8787"
       OPENBURROW_RELAY_RETENTION_DAYS: ${OPENBURROW_RELAY_RETENTION_DAYS:-30}
       OPENBURROW_RELAY_METRICS_ENABLED: "true"
+      # Accounts: Clerk sign-in (Google/GitHub), email invites. Empty = off.
+      OPENBURROW_RELAY_CLERK_ISSUER: ${OPENBURROW_RELAY_CLERK_ISSUER:-}
+      OPENBURROW_RELAY_CLERK_AUTHORIZED_PARTIES: ${OPENBURROW_RELAY_CLERK_AUTHORIZED_PARTIES:-}
+      OPENBURROW_RELAY_WEB_URL: ${OPENBURROW_RELAY_WEB_URL:-}
+      OPENBURROW_RELAY_RESEND_API_KEY: ${OPENBURROW_RELAY_RESEND_API_KEY:-}
+      OPENBURROW_RELAY_MAIL_FROM: ${OPENBURROW_RELAY_MAIL_FROM:-}
     # Not published to the host either. Whatever terminates TLS talks to this
     # over the compose network; the relay has no business being directly
     # reachable, and `expose` documents that without opening a port.

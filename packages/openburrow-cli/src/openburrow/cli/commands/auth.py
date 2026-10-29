@@ -24,13 +24,20 @@ from typing import Annotated, Any
 
 import typer
 
+from openburrow.cli.commands import account
 from openburrow.cli.context import CliContext
 from openburrow.cli.output import emit, info, success, warn
 from openburrow.core.logging import get_logger
 
 log = get_logger(__name__)
 
-app = typer.Typer(help="Log in to credential providers.", no_args_is_help=True)
+app = typer.Typer(
+    help="Sign in to your OpenBurrow account, or to a credential provider.",
+    invoke_without_command=True,
+)
+# `burrow login` with no subcommand signs in to the account; `burrow login github`
+# still stores a GitHub token for the integrations.
+app.callback()(account.login)
 
 _DEVICE_CODE_URL = "https://github.com/login/device/code"
 # S105 is a false positive here and worth the directive: the rule matches on the

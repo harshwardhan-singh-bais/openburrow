@@ -277,7 +277,11 @@ class RelayStore:
         created_by: str,
         retention_days: int | None = None,
         metadata: dict[str, Any] | None = None,
+        org: str = "",
     ) -> Room:
+        meta = dict(metadata or {})
+        if org:
+            meta["org"] = org
         room = Room(
             id=new_relay_id(ROOM_PREFIX),
             repo_slug=repo_slug,
@@ -287,7 +291,7 @@ class RelayStore:
             retention_days=self.settings.retention_days
             if retention_days is None
             else retention_days,
-            metadata_=metadata or {},
+            metadata_=meta,
         )
         async with self.session() as session:
             session.add(room)
@@ -335,6 +339,26 @@ class RelayStore:
                 .order_by(col(Room.created_at).desc())
             )
             return list(result.all())
+
+    async def rooms_for_org(self, org: str) -> list[Room]:
+        """Rooms belonging to one organisation/tenant (item 232)."""
+        async with self.session() as session:
+            result = await session.exec(select(Room).order_by(col(Room.created_at).desc()))
+            rooms = list(result.all())
+        return [room for room in rooms if str((room.metadata_ or {}).get("org") or "") == org]
+
+    async def set_room_brain_sharing(self, room_id: str, enabled: bool) -> bool:
+        """Item 240: opt a room in/out of org-wide Brain/Lesson sharing."""
+        async with self.session() as session:
+            room = await session.get(Room, room_id)
+            if room is None:
+                return False
+            meta = dict(room.metadata_ or {})
+            meta["share_brain"] = enabled
+            room.metadata_ = meta
+            session.add(room)
+            await session.commit()
+        return True
 
     async def set_room_archived(self, room_id: str, archived: bool) -> bool:
         async with self.session() as session:
@@ -638,10 +662,7 @@ class RelayStore:
         since = since or {}
         if since:
             thresholds = [(col(RelayEvent.origin_repo) == repo, seq) for repo, seq in since.items()]
-            stmt = stmt.where(
-                col(RelayEvent.origin_seq)
-                > case(*thresholds, value=RelayEvent.origin_repo, else_=0)
-            )
+            stmt = stmt.where(col(RelayEvent.origin_seq) > case(*thresholds, else_=0))
 
         if session_id:
             stmt = stmt.where(col(RelayEvent.session_id) == session_id)

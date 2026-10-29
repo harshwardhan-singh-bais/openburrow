@@ -48,6 +48,7 @@ from openburrow.relay.errors import (
     RateLimitedError,
     RoomFullError,
     RoomNotFoundError,
+    TenantQuotaError,
 )
 from openburrow.relay.hub import Connection
 from openburrow.relay.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE, render as render_metrics
@@ -159,6 +160,7 @@ class RedeemRequest(BaseModel):
     invite: str = Field(min_length=8, max_length=512)
     subject: str = Field(min_length=1, max_length=200)
     display_name: str = Field(default="", max_length=200)
+    ledger_ref: str = Field(default="", max_length=128)
 
 
 class SshChallengeRequest(BaseModel):
@@ -170,6 +172,7 @@ class SshAuthRequest(BaseModel):
     challenge: str = Field(min_length=8, max_length=1024)
     signature: str = Field(min_length=8, max_length=8192)
     display_name: str = Field(default="", max_length=200)
+    ledger_ref: str = Field(default="", max_length=128)
 
 
 class CreateRoomRequest(BaseModel):
@@ -177,6 +180,7 @@ class CreateRoomRequest(BaseModel):
     name: str = Field(default="", max_length=200)
     created_by: str = Field(default="", max_length=200)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
+    org: str = Field(default="", max_length=200)
 
 
 class CreateInviteRequest(BaseModel):
@@ -225,6 +229,7 @@ async def auth_token(request: Request, body: RedeemRequest) -> dict[str, Any]:
         member=member.id,
         subject=member.subject,
         role=member.room_role,
+        ledger_ref=body.ledger_ref,
     )
     state.metrics.tokens_issued.inc()
 
@@ -340,6 +345,7 @@ async def ssh_auth(request: Request, body: SshAuthRequest) -> dict[str, Any]:
         member=member.id,
         subject=subject,
         role=member.room_role,
+        ledger_ref=body.ledger_ref,
     )
     state.metrics.tokens_issued.inc()
     log.info("relay.ssh_auth", room=room.id, member=member.id, subject=subject[:32])
@@ -417,15 +423,31 @@ async def create_room(
             },
         }
 
+    org = body.org or body.created_by or "default"
+    # Item 235: per-tenant session/room quota.
+    if state.settings.quota_sessions > 0:
+        existing_org_rooms = await state.store.rooms_for_org(org)
+        if len(existing_org_rooms) >= state.settings.quota_sessions:
+            raise TenantQuotaError(
+                f"organisation {org!r} has reached its room quota",
+                hint="Archive an unused room or raise OPENBURROW_RELAY_QUOTA_SESSIONS.",
+                context={"org": org, "quota": state.settings.quota_sessions},
+            )
     room = await state.store.create_room(
         repo_slug=body.repo_slug,
         name=body.name or body.repo_slug,
         created_by=body.created_by or "operator",
         retention_days=body.retention_days,
+        org=org,
     )
     return {
         "created": True,
-        "room": {"id": room.id, "repo_slug": room.repo_slug, "name": room.name},
+        "room": {
+            "id": room.id,
+            "repo_slug": room.repo_slug,
+            "name": room.name,
+            "org": room.org,
+        },
     }
 
 
@@ -450,6 +472,7 @@ async def get_room(
             "id": record.id,
             "repo_slug": record.repo_slug,
             "name": record.name,
+            "org": record.org,
             "archived": record.archived,
             "retention_days": record.retention_days,
         },
@@ -471,17 +494,35 @@ async def create_invite(
     room: str,
     body: CreateInviteRequest,
     authorization: str | None = Header(default=None),
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
 ) -> dict[str, Any]:
-    """Mint an invite. Owner only.
+    """Mint an invite. Owner only — or the operator key for the first owner.
 
     The plaintext token appears in this response and nowhere else, ever. It is
     stored as a SHA-256 hash, so "resend the invite" is not a feature the relay
     can offer — which is the correct property for a credential.
+
+    The operator-key path exists because a new room has no members yet and a
+    room cannot acquire an owner without an invite: without this bootstrap an
+    operator could create a room and then never authorise anyone to enter it.
     """
     state = state_of(request)
-    claims = _require_token(state, authorization=authorization)
+    admin_configured = bool(
+        (state.settings.extra.get("ADMIN_KEY") or os.environ.get(ADMIN_KEY_VAR, "")).strip()
+    )
+    admin_path = admin_configured and x_admin_key is not None
+    claims = None
+    if admin_path:
+        _require_admin(state, x_admin_key)
+        claims_subject = "operator"
+    else:
+        # Authenticate before touching the database so an unauthenticated caller
+        # gets 401 even when the database is unreachable (and cannot probe rooms).
+        claims = _require_token(state, authorization=authorization)
+        claims_subject = claims.subject
     record = await state.store.require_room(room)
-    _require_role(claims, RoomRole.OWNER, room=record.id)
+    if claims is not None:
+        _require_role(claims, RoomRole.OWNER, room=record.id)
 
     try:
         role = RoomRole(body.role)
@@ -495,7 +536,7 @@ async def create_invite(
     token, invite = await state.store.create_invite(
         room_id=record.id,
         role=role,
-        created_by=claims.subject,
+        created_by=claims_subject,
         days=body.days,
         max_uses=body.max_uses,
         label=body.label or body.subject,
@@ -577,6 +618,144 @@ async def revoke_invite(
     return {"revoked": revoked, "invite": invite_id}
 
 
+@router.get("/orgs/{org}/rooms")
+async def list_org_rooms(
+    request: Request,
+    org: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Item 232: org/team/workspace hierarchy — rooms for one organisation."""
+    state = state_of(request)
+    claims = _require_token(state, authorization=authorization)
+    rooms = await state.store.rooms_for_org(org)
+    # Only rooms the caller is a member of are visible.
+    visible = []
+    for room in rooms:
+        member = await state.store.get_member(room.id, claims.subject)
+        if member is not None:
+            visible.append(
+                {"id": room.id, "repo_slug": room.repo_slug, "name": room.name, "org": org}
+            )
+    return {"org": org, "rooms": visible}
+
+
+@router.post("/rooms/{room}/brain/share")
+async def share_brain(
+    request: Request,
+    room: str,
+    body: dict[str, Any],
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Item 240: toggle org-wide Brain/Lesson sharing for a room."""
+    state = state_of(request)
+    claims = _require_token(state, authorization=authorization)
+    record = await state.store.require_room(room)
+    await _require_membership(state, record.id, claims)
+    _require_role(claims, RoomRole.OWNER, room=record.id)
+    enabled = bool(body.get("enabled", True))
+    if not state.settings.share_brain and enabled:
+        raise BadRequestError(
+            "brain sharing is disabled on this relay",
+            hint="Set OPENBURROW_RELAY_SHARE_BRAIN=1 to allow cross-workspace sharing.",
+        )
+    await state.store.set_room_brain_sharing(record.id, enabled)
+    return {"room": record.id, "share_brain": enabled}
+
+
+@router.get("/rooms/{room}/brain")
+async def shared_brain(
+    request: Request,
+    room: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Read the shared Brain doc snapshot when sharing is enabled (item 240)."""
+    state = state_of(request)
+    claims = _require_token(state, authorization=authorization)
+    record = await state.store.require_room(room)
+    await _require_membership(state, record.id, claims)
+    if not state.settings.share_brain or not bool((record.metadata_ or {}).get("share_brain")):
+        raise BadRequestError(
+            "brain sharing is not enabled for this room",
+            hint='An owner can POST /rooms/{room}/brain/share with {"enabled": true}.',
+        )
+    snapshot = await state.store.load_doc(record.id)
+    if snapshot is None:
+        return {"room": record.id, "version": 0, "snapshots": []}
+    return {
+        "room": record.id,
+        "version": snapshot.version,
+        "update_b64": snapshot.update_b64,
+    }
+
+
+@router.get("/rooms/{room}/presence")
+async def room_presence(
+    request: Request,
+    room: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Who is in the room right now: members, local connections and agent identities."""
+    state = state_of(request)
+    claims = _require_token(state, authorization=authorization)
+    record = await state.store.require_room(room)
+    await _require_membership(state, record.id, claims)
+    conns = state.hub.room_connections(record.id)
+    online_subjects = {conn.subject for conn in conns if not conn.closed}
+    members = await state.store.list_members(record.id)
+    rooms_presence = state.presence.get(record.id, {})
+    agents: list[dict[str, Any]] = []
+    for origin_repo, entry in rooms_presence.items():
+        payload = entry.get("payload") if isinstance(entry, dict) else {}
+        if not isinstance(payload, dict):
+            continue
+        for agent in payload.get("agents") or []:
+            if not isinstance(agent, dict):
+                continue
+            agents.append(
+                {
+                    **agent,
+                    "origin_repo": origin_repo,
+                    "machine": payload.get("machine") or origin_repo,
+                    "updated_at": entry.get("updated_at") or "",
+                }
+            )
+    return {
+        "room": record.id,
+        "online_members": sorted(online_subjects),
+        "members": [
+            {
+                "subject": member.subject,
+                "display_name": member.display_name,
+                "role": str(member.room_role),
+                "online": member.subject in online_subjects,
+                "last_seen_at": member.last_seen_at.isoformat() if member.last_seen_at else None,
+            }
+            for member in members
+        ],
+        "agents": agents,
+    }
+
+
+@router.get("/rooms/{room}/usage")
+async def room_usage(
+    request: Request,
+    room: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Item 237: cost/usage attribution per teammate/session on the relay."""
+    state = state_of(request)
+    claims = _require_token(state, authorization=authorization)
+    record = await state.store.require_room(room)
+    await _require_membership(state, record.id, claims)
+    by_member = state.usage.get(record.id, {})
+    totals = {
+        "tokens": sum(float(v.get("tokens", 0)) for v in by_member.values()),
+        "cost_usd": round(sum(float(v.get("cost_usd", 0)) for v in by_member.values()), 6),
+        "events": sum(float(v.get("events", 0)) for v in by_member.values()),
+    }
+    return {"room": record.id, "totals": totals, "by_member": by_member}
+
+
 # ==========================================================================
 # Events
 # ==========================================================================
@@ -634,11 +813,11 @@ async def publish_events(
     await _require_membership(state, record.id, claims)
     _require_role(claims, RoomRole.MAINTAINER, room=record.id)
 
+    _check_ledger_provenance(claims, body.events)
     result = await state.store.append_events(record.id, body.events)
     if result.accepted:
-        # Fan out only the events that were actually stored. Re-fanning a
-        # duplicate would deliver the same event twice to every client, which is
-        # the one thing the dedupe exists to prevent.
+        _record_usage(state, record.id, result.accepted_events)
+        _record_presence(state, record.id, result.accepted_events)
         await _fan_out(state, record.id, result)
 
     return {"room": record.id, **result.to_dict()}
@@ -797,8 +976,15 @@ async def _handle_publish(
         )
         return
 
+    try:
+        _check_ledger_provenance(conn.claims, events)
+    except AuthError as exc:
+        await websocket.send_json({"type": "error", "code": exc.code, "message": str(exc)})
+        return
     result = await state.store.append_events(conn.room, events)
     if result.accepted:
+        _record_usage(state, conn.room, result.accepted_events)
+        _record_presence(state, conn.room, result.accepted_events)
         await _fan_out(state, conn.room, result, exclude=conn.id)
     await websocket.send_json({"type": "ack", **result.to_dict()})
 
@@ -1028,6 +1214,7 @@ async def _admit_socket(
             subject=member.subject,
             role=member.room_role,
         )
+        conn.claims = claims
     except RoomNotFoundError as exc:
         await _ws_close(websocket, 4404, exc.message)
         return None
@@ -1308,6 +1495,86 @@ async def _fan_out(
             origin_repo=str(row["origin_repo"]),
             origin_seq=int(row["origin_seq"]),
         )
+
+
+def _check_ledger_provenance(claims: TokenClaims, events: list[dict[str, Any]]) -> None:
+    """Item 245: a delegated event must match the token's ledger provenance."""
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        raw_payload = event.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        delegation_id = str(
+            event.get("delegation_id") or payload.get("delegation_id") or ""
+        ).strip()
+        if not delegation_id:
+            continue
+        if not claims.ledger_ref:
+            raise AuthError(
+                "delegated event has no ledger provenance on its token",
+                hint="Authenticate with an invite/token bound to the delegation ledger id.",
+                context={"delegation_id": delegation_id},
+            )
+        if claims.ledger_ref != delegation_id:
+            raise AuthError(
+                "token ledger provenance does not match the delegated event",
+                hint="The event references a different delegation than this token authorises.",
+                context={
+                    "token_ledger_ref": claims.ledger_ref,
+                    "event_delegation_id": delegation_id,
+                },
+            )
+
+
+def _record_presence(state: AppState, room_id: str, rows: list[Any]) -> None:
+    """Remember the latest presence payload per origin for the presence route."""
+    room_presence = state.presence.setdefault(room_id, {})
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event_type") != "chat.presence":
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        origin = str(row.get("origin_repo") or "unknown")
+        room_presence[origin] = {
+            "payload": payload,
+            "updated_at": _now_iso(),
+        }
+
+
+def _record_usage(state: AppState, room_id: str, rows: list[Any]) -> None:
+    """Accumulate per-member token/cost attribution from relayed events."""
+    room_usage = state.usage.setdefault(room_id, {})
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_payload = row.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        sender = payload.get("sender") if isinstance(payload.get("sender"), dict) else {}
+        member = str(
+            (sender or {}).get("identity")
+            or payload.get("sender_identity")
+            or payload.get("sender_human")
+            or payload.get("sender_lane")
+            or row.get("lane_id")
+            or "unknown"
+        )
+        owner = str((sender or {}).get("owner") or payload.get("owner") or "")
+        entry = room_usage.setdefault(
+            member, {"tokens": 0.0, "cost_usd": 0.0, "events": 0.0, "owner": owner}
+        )
+        if owner:
+            entry["owner"] = owner
+        entry["events"] += 1.0
+        raw_usage = payload.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else payload
+        tokens = 0.0
+        for key in ("tokens", "tokens_in", "tokens_out", "input_tokens", "output_tokens"):
+            with contextlib.suppress(TypeError, ValueError):
+                tokens += float(usage.get(key) or 0)
+        entry["tokens"] += tokens
+        with contextlib.suppress(TypeError, ValueError):
+            entry["cost_usd"] += float(usage.get("cost_usd") or usage.get("cost") or 0)
 
 
 def _now_iso() -> str:

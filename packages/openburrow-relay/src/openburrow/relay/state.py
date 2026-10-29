@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from openburrow.relay.config import RelaySettings
 from openburrow.relay.hub import Hub
@@ -33,6 +34,12 @@ class AppState:
     http_buckets: BucketRegistry = field(default_factory=lambda: BucketRegistry(rate=1.0, burst=10))
     started_at: float = field(default_factory=time.monotonic)
     ready: bool = False
+    #: Usage attribution per room -> member -> {tokens, cost_usd, events}
+    #: (item 237), fed from relayed event payloads.
+    usage: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    #: Latest presence payloads published per room/origin_repo:
+    #: ``{room_id: {origin_repo: {"payload": {...}, "updated_at": iso}}}``.
+    presence: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
 
     @classmethod
     def build(cls, settings: RelaySettings, *, metrics: RelayMetrics | None = None) -> AppState:

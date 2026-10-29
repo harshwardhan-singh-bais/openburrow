@@ -70,6 +70,8 @@ class Connection:
     #: Highest ``origin_seq`` seen per origin repo, so a lag notice can tell the
     #: client exactly where to resume from.
     last_seq: dict[str, int] = field(default_factory=dict)
+    #: Verified claims for this connection (set after admission).
+    claims: Any = None
 
     @property
     def age_s(self) -> float:
@@ -112,6 +114,8 @@ class Hub:
         self._by_room: dict[str, dict[ConnectionId, Connection]] = {}
         self._by_member: dict[tuple[str, str], set[ConnectionId]] = {}
         self._by_id: dict[ConnectionId, Connection] = {}
+        #: Round-robin cursor per room when fair scheduling is enabled.
+        self._rr: dict[str, int] = {}
 
     # --- admission --------------------------------------------------------
     def admit(
@@ -238,7 +242,14 @@ class Hub:
         fact about one client, and the caller has no useful recovery.
         """
         delivered = 0
-        for conn in list(self._by_room.get(room, {}).values()):
+        conns = list(self._by_room.get(room, {}).values())
+        if self.settings.fair_scheduling and len(conns) > 1:
+            # Item 236: rotate the starting point each fan-out so no single
+            # connection always sits at the head of the queue under load.
+            start = self._rr.get(room, 0) % len(conns)
+            conns = conns[start:] + conns[:start]
+            self._rr[room] = start + 1
+        for conn in conns:
             if conn.kind != kind or conn.closed or conn.id == exclude:
                 continue
             if origin_repo is not None and origin_seq is not None:

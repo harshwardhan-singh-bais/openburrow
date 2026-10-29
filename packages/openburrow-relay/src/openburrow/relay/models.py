@@ -98,6 +98,11 @@ class Room(SQLModel, table=True):
         sa_column=Column("metadata", JSON, nullable=False),
     )
 
+    @property
+    def org(self) -> str:
+        """Owning organisation/tenant (item 232), stored in metadata."""
+        return str((self.metadata_ or {}).get("org") or "")
+
 
 class Member(SQLModel, table=True):
     """A person's membership of one room."""

@@ -86,6 +86,13 @@ class AdminSurfaceDisabledError(RelayError):
 # --------------------------------------------------------------------------
 # Limits
 # --------------------------------------------------------------------------
+class TenantQuotaError(RelayError):
+    """A tenant exceeded its configured session/lane quota (item 235)."""
+
+    code = "openburrow.relay_quota_exceeded"
+    status_code = 429
+
+
 class RateLimitedError(RelayError):
     """Too many events for this connection's bucket."""
 

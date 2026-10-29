@@ -76,6 +76,13 @@ class RelaySettings:
     #: marks the client lagged, rather than blocking the fan-out for everyone.
     outbound_queue_size: int = 512
     max_doc_frame_bytes: int = 1024 * 1024
+    #: Per-tenant (org) quotas (items 235/236). 0 disables a quota.
+    quota_sessions: int = 50
+    quota_lanes: int = 200
+    fair_scheduling: bool = True
+    #: Cross-workspace Brain/Lesson sharing toggle (item 240).
+    share_brain: bool = False
+    private_by_default: bool = True
 
     # --- observability ----------------------------------------------------
     log_level: str = "INFO"
@@ -257,6 +264,11 @@ def _from_mapping(environ: dict[str, str]) -> RelaySettings:
         "LOG_LEVEL",
         "LOG_FORMAT",
         "METRICS_ENABLED",
+        "QUOTA_SESSIONS",
+        "QUOTA_LANES",
+        "FAIR_SCHEDULING",
+        "SHARE_BRAIN",
+        "PRIVATE_BY_DEFAULT",
     }
     # The relay *client* lives under the same prefix — `OPENBURROW_RELAY_ENABLED`,
     # `_URL`, `_TOKEN`, `_ORG` and friends are what a CLI sets to *talk to* a
@@ -309,6 +321,11 @@ def _from_mapping(environ: dict[str, str]) -> RelaySettings:
         max_connections_per_member=get_int("MAX_CONNECTIONS_PER_MEMBER", 8),
         outbound_queue_size=get_int("OUTBOUND_QUEUE_SIZE", 512),
         max_doc_frame_bytes=get_int("MAX_DOC_FRAME_BYTES", 1024 * 1024),
+        quota_sessions=get_int("QUOTA_SESSIONS", 50),
+        quota_lanes=get_int("QUOTA_LANES", 200),
+        fair_scheduling=get_bool("FAIR_SCHEDULING", True),
+        share_brain=get_bool("SHARE_BRAIN", False),
+        private_by_default=get_bool("PRIVATE_BY_DEFAULT", True),
         log_level=str(get("LOG_LEVEL", "INFO")).upper(),
         log_format=str(get("LOG_FORMAT", "json")),
         metrics_enabled=get_bool("METRICS_ENABLED", True),

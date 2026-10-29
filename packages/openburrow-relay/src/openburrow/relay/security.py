@@ -20,6 +20,10 @@ The algorithm is pinned explicitly at decode time. Accepting the algorithm named
 in the token header is the classic JWT vulnerability — an attacker sets
 ``alg: none`` or swaps HS256 for RS256 and signs with the public key — and the
 only defence that works is refusing to read the header at all.
+
+PyJWT rather than python-jose: python-jose is effectively unmaintained and pulls
+in ``ecdsa``, which has open timing advisories with no fixed release. PyJWT ships
+its own types and is maintained; for HS256 the two are equivalent.
 """
 
 from __future__ import annotations
@@ -32,7 +36,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from jose import ExpiredSignatureError, JWTError, jwt
+import jwt
+from jwt import ExpiredSignatureError, InvalidTokenError
 
 from openburrow.core.logging import get_logger
 from openburrow.relay.config import RelaySettings
@@ -83,6 +88,8 @@ class TokenClaims:
     issued_at: int
     expires_at: int
     jti: str
+    #: Delegation/ledger provenance this token is tied to (item 245).
+    ledger_ref: str = ""
 
     @property
     def ttl_remaining(self) -> int:
@@ -97,6 +104,7 @@ class TokenClaims:
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
             "ttl_remaining_s": self.ttl_remaining,
+            "ledger_ref": self.ledger_ref,
         }
 
 
@@ -146,6 +154,7 @@ def issue_token(
     subject: str,
     role: RoomRole,
     ttl_s: int | None = None,
+    ledger_ref: str = "",
 ) -> tuple[str, TokenClaims]:
     """Mint a room token. Returns the encoded JWT and the claims it carries."""
     now = int(time.time())
@@ -158,6 +167,7 @@ def issue_token(
         issued_at=now,
         expires_at=now + ttl,
         jti=secrets.token_hex(8),
+        ledger_ref=ledger_ref,
     )
     payload = {
         "iss": settings.jwt_issuer,
@@ -170,6 +180,7 @@ def issue_token(
         "nbf": claims.issued_at,
         "exp": claims.expires_at,
         "jti": claims.jti,
+        "ledger_ref": ledger_ref,
     }
     token = jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)
     return token, claims
@@ -201,14 +212,16 @@ def verify_token(
             algorithms=[ALGORITHM],  # pinned: never read `alg` from the header
             audience=settings.jwt_audience,
             issuer=settings.jwt_issuer,
-            options={"leeway": LEEWAY_S},
+            leeway=LEEWAY_S,
+            # Every claim we mint is mandatory; a token missing one is not ours.
+            options={"require": ["exp", "iat", "nbf", "iss", "aud", "sub"]},
         )
     except ExpiredSignatureError as exc:
         raise TokenExpiredError(
             "room token has expired",
             hint="Redeem your invite again, or ask a room owner for a fresh one.",
         ) from exc
-    except JWTError as exc:
+    except InvalidTokenError as exc:
         raise AuthError(
             "room token is not valid",
             hint="The token is malformed, signed with a different secret, or issued for another relay.",
@@ -251,6 +264,7 @@ def verify_token(
         issued_at=int(payload.get("iat") or 0),
         expires_at=int(payload.get("exp") or 0),
         jti=str(payload.get("jti") or ""),
+        ledger_ref=str(payload.get("ledger_ref") or ""),
     )
 
 
@@ -692,8 +706,8 @@ def verify_ssh_signature(public_key: str, challenge: str, signature_b64: str) ->
     try:
         from cryptography.hazmat.primitives.serialization import load_ssh_public_key
     except ImportError:
-        # Declared transitively via python-jose's dependency chain; if it is
-        # genuinely missing, SSH auth is unavailable and False is honest.
+        # Declared directly in this package's manifest; if it is somehow
+        # missing, SSH auth is unavailable and False is honest.
         return False
 
     if not public_key or not challenge or not signature_b64:
@@ -726,6 +740,7 @@ def provenance_extension(claims: TokenClaims) -> dict[str, Any]:
             "jti": claims.jti,
             "issued_at": claims.issued_at,
             "issuer": "openburrow-relay",
+            "ledger_ref": claims.ledger_ref,
         }
     }
 

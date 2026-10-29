@@ -15,7 +15,10 @@ dependencies = [
   "asyncpg>=0.30",
   "sqlmodel>=0.0.22",
   "sqlalchemy[asyncio]>=2.0.36",
-  "python-jose[cryptography]>=3.3",
+  # >=2.15: earlier releases carry PYSEC-2026-4183 (OKP key confusion).
+  "pyjwt>=2.15",
+  # SSH-signature auth in security.py; was only reachable via python-jose before.
+  "cryptography>=44",
   "httpx>=0.27",
   "prometheus-client>=0.21",
   # Deliberately absent, each for a concrete reason rather than an oversight:

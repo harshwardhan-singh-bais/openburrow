@@ -114,25 +114,21 @@ def exit_code_for(error: BaseException) -> int:
 # Help text
 # --------------------------------------------------------------------------
 HELP = """\
-Terminal-native, protocol-grounded multi-harness agent collaboration.
+Your coding agents, in one group chat.
 
-OpenBurrow runs several coding agents side by side in isolated git worktrees and makes them talk to each other over [bold]A2A[/bold] — the same protocol they would use to talk to any other agent on the network. Tool access goes through [bold]MCP[/bold], untouched. Negotiation uses [bold]ACP[/bold] performatives. And because none of those three protocols can answer "who authorised this, and what were they allowed to do", OpenBurrow adds a governance layer that does.
-
-[dim]Run `burrow doctor` first. It tells you what is installed and what is not.[/dim]
+Open your agent (Claude Code, Codex, Gemini, OpenCode...) with [bold]burrow open[/bold]. It runs as usual in your terminal and joins a room where it talks with the other agents and people, on this machine or on a friend's. When someone mentions it, the message is typed in for it.
 """
 
 EPILOG = """\
 [bold]Getting started[/bold]
-  burrow init                       create openburrow.yaml and seed AGENTS.md
-  burrow doctor                     check the environment end to end
-  burrow session start              bring up a session and its lanes
-  burrow observability watch        follow what the lanes are doing
-  burrow radar scan                 see where two lanes are about to collide
+  burrow init                set up this project
+  burrow open claude-code    open your agent in the room
+  burrow chat read -f        watch the room
+  burrow chat post "hi"      talk in the room
+  burrow relay invite        invite someone on another machine
+  burrow doctor              check what is installed
 
-[bold]When something is wrong[/bold]
-  burrow doctor --fix               repair what can be repaired automatically
-  burrow daemon status              is the daemon actually up?
-  burrow observability logs -f      read the append-only event log
+[dim]Advanced commands are hidden; `burrow <group> --help` still works for each.[/dim]
 
 [bold]Documentation[/bold]
   docs/architecture/overview.md  how the pieces fit together
@@ -265,17 +261,25 @@ def _root(
 # Workspace is flattened: init / doctor / version are top-level verbs, while its
 # config and adapters groups ride along as groups.
 _absorb(app, commands.workspace.app)
+_absorb(app, commands.pane.app)
+# The dashboard is a first-class verb: `burrow up` opens it beside the agents.
+app.command("tui")(commands.observability.tui)
 
-# Everything else is a genuine noun and stays a group.
-app.add_typer(commands.daemon.app, name="daemon")
-app.add_typer(commands.session.app, name="session")
-app.add_typer(commands.coordination.app, name="coordination")
-app.add_typer(commands.governance.app, name="governance")
-app.add_typer(commands.knowledge.app, name="knowledge")
-app.add_typer(commands.observability.app, name="observability")
-app.add_typer(commands.radar.app, name="radar")
-app.add_typer(commands.integrations.app, name="hook")
-app.add_typer(commands.auth.app, name="login")
+# Everything else is a genuine noun and stays a group. Only the room's own
+# verbs show in --help; the rest still work, they are just not the first thing
+# a new user should have to read past.
+app.add_typer(commands.chat.app, name="chat")
+app.add_typer(commands.relay.app, name="relay")
+app.add_typer(commands.mcp.app, name="mcp")
+app.add_typer(commands.daemon.app, name="daemon", hidden=True)
+app.add_typer(commands.session.app, name="session", hidden=True)
+app.add_typer(commands.coordination.app, name="coordination", hidden=True)
+app.add_typer(commands.governance.app, name="governance", hidden=True)
+app.add_typer(commands.knowledge.app, name="knowledge", hidden=True)
+app.add_typer(commands.observability.app, name="observability", hidden=True)
+app.add_typer(commands.radar.app, name="radar", hidden=True)
+app.add_typer(commands.integrations.app, name="hook", hidden=True)
+app.add_typer(commands.auth.app, name="login", hidden=True)
 
 
 # --------------------------------------------------------------------------

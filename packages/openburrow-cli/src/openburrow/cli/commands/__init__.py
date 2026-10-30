@@ -19,26 +19,34 @@ why ``burrow --help`` stays fast.
 
 from openburrow.cli.commands import (
     auth,
+    chat,
     coordination,
     daemon,
     governance,
     integrations,
     knowledge,
+    mcp,
     observability,
+    pane,
     radar,
+    relay,
     session,
     workspace,
 )
 
 __all__ = [
     "auth",
+    "chat",
     "coordination",
     "daemon",
     "governance",
     "integrations",
     "knowledge",
+    "mcp",
     "observability",
+    "pane",
     "radar",
+    "relay",
     "session",
     "workspace",
 ]

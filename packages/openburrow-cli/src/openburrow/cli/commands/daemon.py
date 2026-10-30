@@ -190,6 +190,52 @@ def restart(ctx: typer.Context) -> None:
     start(ctx, foreground=False, wait=True)
 
 
+@app.command("autostart")
+def autostart(
+    ctx: typer.Context,
+    action: Annotated[
+        str,
+        typer.Argument(help="enable | disable | status"),
+    ] = "status",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show the service file without writing it.")
+    ] = False,
+) -> None:
+    """Item 67: install or remove daemon start-on-login for this platform."""
+    from openburrow.cli import autostart as autostart_mod
+
+    context: CliContext = ctx.obj
+    repo_root = context.repo_root_path().resolve()
+    plan = autostart_mod.build_plan(repo_root)
+    action_norm = action.strip().lower()
+    if action_norm in {"enable", "install", "on"}:
+        result = autostart_mod.install(plan, dry_run=dry_run)
+    elif action_norm in {"disable", "uninstall", "remove", "off"}:
+        result = autostart_mod.uninstall(plan, dry_run=dry_run)
+    elif action_norm in {"status", "show"}:
+        result = autostart_mod.status(plan)
+    else:
+        failure(f"unknown autostart action {action!r} (use enable|disable|status)")
+        raise typer.Exit(code=2)
+
+    def render(data: dict) -> None:
+        state = (
+            "installed"
+            if data.get("installed")
+            else ("removed" if data.get("removed") else "not installed")
+        )
+        print_kv(
+            {
+                "platform": data["platform"],
+                "kind": data["kind"],
+                "path": data["path"],
+                "state": state,
+            }
+        )
+
+    emit(context, result, human_renderer=render)
+
+
 @app.command("status")
 def status(ctx: typer.Context) -> None:
     """Report whether the daemon is up, and what it is holding."""

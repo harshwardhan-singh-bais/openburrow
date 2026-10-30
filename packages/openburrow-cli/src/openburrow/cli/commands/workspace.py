@@ -20,6 +20,7 @@ from typing import Annotated, Protocol
 import typer
 
 from openburrow.adapters import build_registry
+from openburrow.cli import githooks
 from openburrow.cli.context import CliContext
 from openburrow.cli.output import (
     banner,
@@ -54,6 +55,57 @@ from openburrow.core.version import __version__, version_info
 from openburrow.daemon.sandbox import plan as sandbox_plan
 
 app = typer.Typer(help="Workspace setup, diagnostics, and configuration.", no_args_is_help=True)
+hooks_app = typer.Typer(help="Install and inspect repository git hooks.", no_args_is_help=True)
+app.add_typer(hooks_app, name="hooks", hidden=True)
+
+
+@hooks_app.command("install")
+def hooks_install(ctx: typer.Context) -> None:
+    """Install the pre-commit secret scanner (item 247)."""
+    context: CliContext = ctx.obj
+    repo_root = _repo_or_cwd()
+    path = githooks.install(repo_root)
+    payload = {"installed": True, "path": str(path), "setting": "secrets_scan_before_commit"}
+
+    def render(result: dict) -> None:
+        success(f"installed pre-commit secret scan at {result['path']}")
+
+    emit(context, payload, human_renderer=render)
+
+
+@hooks_app.command("status")
+def hooks_status(ctx: typer.Context) -> None:
+    """Show whether the pre-commit secret scan is installed."""
+    context: CliContext = ctx.obj
+    repo_root = _repo_or_cwd()
+    data = githooks.status(repo_root)
+
+    def render(result: dict) -> None:
+        print_kv(result)
+
+    emit(context, data, human_renderer=render)
+
+
+@hooks_app.command("remove")
+def hooks_remove(ctx: typer.Context) -> None:
+    """Remove only OpenBurrow's block from the pre-commit hook."""
+    context: CliContext = ctx.obj
+    repo_root = _repo_or_cwd()
+    removed = githooks.uninstall(repo_root)
+    payload = {"removed": removed, "repo_root": str(repo_root)}
+
+    def render(result: dict) -> None:
+        if result["removed"]:
+            success("removed OpenBurrow secret scan hook block")
+        else:
+            info("no OpenBurrow hook block found")
+
+    emit(context, payload, human_renderer=render)
+
+
+def _repo_or_cwd() -> Path:
+    root = find_repo_root_or_none()
+    return root if root is not None else Path.cwd()
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +137,7 @@ def _declared_credentials(registry: object, harness: str) -> list[str]:
 
 
 @app.command("init")
-def init(
+def init(  # noqa: PLR0915
     ctx: typer.Context,
     path: Annotated[Path | None, typer.Argument(help="Repository root. Defaults to cwd.")] = None,
     name: Annotated[str, typer.Option("--name", "-n", help="Project name.")] = "",
@@ -117,6 +169,7 @@ def init(
         repo_root = Path(path).expanduser().resolve() if path else Path.cwd()
         if not (repo_root / ".git").exists():
             warn(f"{repo_root} is not a git repository — initialising anyway")
+    git_repo = (repo_root / ".git").exists()
 
     existing = find_config_file(repo_root)
     if existing is not None and not force:
@@ -133,7 +186,11 @@ def init(
 
     requested = [item.strip() for item in lanes.split(",") if item.strip()]
     if not requested:
-        requested = [name_ for name_, ok in availability.items() if ok and name_ != "mock"]
+        # ``ide`` is always "installed" (it is our own MCP server); an IDE joins
+        # by itself, so a spawned template for it would be a lane with no agent.
+        requested = [
+            name_ for name_, ok in availability.items() if ok and name_ not in ("mock", "ide")
+        ]
         if not requested:
             requested = ["mock"]
 
@@ -149,12 +206,10 @@ def init(
         info("Lane templates will be written; `burrow doctor` will report them as unavailable.")
 
     # --- build the config --------------------------------------------------
-    roles = ["implementer", "reviewer", "coordinator", "observer"]
     lane_templates = [
         LaneTemplate(
             name=f"{harness}-{index + 1}",
             harness=harness,
-            role=roles[index % len(roles)],
             claims=[],
             env_passthrough=_declared_credentials(registry, harness),
         )
@@ -191,6 +246,14 @@ def init(
         agents_md.write_text(_agents_md_skeleton(repo_root.name), encoding="utf-8")
         created_agents_md = True
 
+    # --- git hooks ---------------------------------------------------------
+    hook_path: Path | None = None
+    if git_repo and config_probe.settings.secrets_scan_before_commit:
+        try:
+            hook_path = githooks.install(repo_root)
+        except Exception as exc:
+            warn(f"could not install the pre-commit secret scan: {exc}")
+
     # --- database ----------------------------------------------------------
     db_info: dict[str, object] = {}
     if not context.no_daemon:
@@ -216,7 +279,29 @@ def init(
             """
             database = await init_database(url)
             try:
-                return {"url": url, "schema": await database.schema_version()}
+                result: dict[str, object] = {"url": url, "schema": await database.schema_version()}
+                # Item 108: AGENTS.md is a first-class Brain seed at init time.
+                try:
+                    from openburrow.brain import BrainStore, extract_candidates
+                    from openburrow.brain.agents_md import read as read_agents
+                    from openburrow.core.paths import repo_id_for
+
+                    text = read_agents(agents_md)
+                    if text.strip():
+                        kid = (
+                            "org"
+                            if str(config_probe.brain.scope) == "org"
+                            else repo_id_for(paths.repo_root)
+                        )
+                        store = BrainStore(database, repo_id=kid)
+                        seeded = 0
+                        for candidate in extract_candidates(text):
+                            await store.promote(candidate)
+                            seeded += 1
+                        result["brain_seeded"] = seeded
+                except Exception as seed_exc:
+                    result["brain_seed_error"] = str(seed_exc)
+                return result
             finally:
                 await database.close()
 
@@ -225,14 +310,24 @@ def init(
         except Exception as exc:
             warn(f"could not initialise the local database: {exc}")
 
+    try:
+        from openburrow.core.paths import register_repo
+
+        register_repo(repo_root)
+    except Exception as exc:
+        warn(f"could not register repository for multi-repo daemons: {exc}")
+
     payload = {
         "repo_root": str(repo_root),
         "config": str(config_path),
         "runtime_dir": str(paths.runtime_dir),
         "worktree_root": str(paths.worktree_root),
+        "git_repo": git_repo,
+        "worktree_pool": str(paths.worktree_root),
         "lanes": [template.name for template in lane_templates],
         "harnesses": requested,
         "agents_md": str(agents_md) if created_agents_md else None,
+        "git_hooks": {"pre_commit": str(hook_path)} if hook_path else {},
         "database": db_info,
     }
 
@@ -249,6 +344,8 @@ def init(
         )
         if result.get("agents_md"):
             info(f"seeded {result['agents_md']}")
+        if result.get("git_hooks", {}).get("pre_commit"):
+            info(f"installed pre-commit secret scan: {result['git_hooks']['pre_commit']}")
         console.print(
             "\n[dim]Next:[/dim] burrow doctor, then burrow session start --name my-first-session"
         )
@@ -397,7 +494,7 @@ def _path_checks(
 
 
 @app.command("doctor")
-def doctor(
+def doctor(  # noqa: PLR0912 - linear dependency-order check list
     ctx: typer.Context,
     fix: Annotated[bool, typer.Option("--fix", help="Create missing directories.")] = False,
     network: Annotated[
@@ -435,6 +532,22 @@ def doctor(
     # --- 2. repository -----------------------------------------------------
     repo_root = find_repo_root_or_none()
     check("repository", repo_root is not None, str(repo_root) if repo_root else "no repo found")
+
+    # Item 247: make the pre-commit scanner's presence visible instead of
+    # letting a configured-but-uninstalled hook look protected.
+    if repo_root is not None and (repo_root / ".git").exists():
+        hook_state = githooks.status(repo_root)
+        if fix and not hook_state["installed"]:
+            githooks.install(repo_root)
+            hook_state = githooks.status(repo_root)
+        check(
+            "git hooks",
+            bool(hook_state["installed"]),
+            str(hook_state["path"])
+            if hook_state["installed"]
+            else "pre-commit secret scan not installed (run `burrow hooks install` or `burrow doctor --fix`)",
+            fixable=True,
+        )
 
     config = None
     if repo_root is not None:
@@ -591,7 +704,7 @@ def _probe_providers(config: object) -> tuple[bool, str]:
 # burrow config
 # ---------------------------------------------------------------------------
 config_app = typer.Typer(help="Inspect and validate openburrow.yaml.", no_args_is_help=True)
-app.add_typer(config_app, name="config")
+app.add_typer(config_app, name="config", hidden=True)
 
 
 @config_app.command("show")
@@ -826,16 +939,100 @@ def adapters_health(ctx: typer.Context) -> None:
 
     def render(data: list[dict]) -> None:
         for row in data:
-            marker = "[green]✓[/green]" if row["ok"] else "[dim]·[/dim]"
+            # ASCII markers only: a redirected Windows console is cp1252 and
+            # raises UnicodeEncodeError on U+2713 before any output is shown.
+            marker = "[green]ok[/green]" if row["ok"] else "[dim]--[/dim]"
             console.print(f"  {marker} {row['harness']:<14} [dim]{row['detail']}[/dim]")
 
     emit(context, results, human_renderer=render)
 
 
+@adapters_app.command("registry")
+def adapters_registry(
+    ctx: typer.Context,
+    url: Annotated[
+        str,
+        typer.Option("--url", help="Registry manifest URL (defaults to adapter_registry_url)."),
+    ] = "",
+) -> None:
+    """Item 256: list built-in adapters and an optional community registry manifest."""
+    import json
+    import urllib.request
+
+    from openburrow.core.config.settings import get_settings
+
+    context: CliContext = ctx.obj
+    config = context.config_or_none()
+    settings = config.settings if config else get_settings()
+    registry = build_registry(settings)
+    builtin = [
+        {
+            "name": row["name"],
+            "source": "builtin",
+            "installed": row["installed"],
+            "binary": row["binary"] or "",
+            "description": row.get("description", ""),
+        }
+        for row in registry.describe_all()
+    ]
+    manifest_url = url or str(getattr(settings, "adapter_registry_url", "") or "")
+    community: list[dict[str, object]] = []
+    registry_error = ""
+    if manifest_url:
+        try:
+            with urllib.request.urlopen(manifest_url, timeout=10) as response:  # noqa: S310
+                payload = json.loads(response.read().decode("utf-8"))
+            entries = payload.get("adapters") if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                raise ValueError("manifest must be an object with an 'adapters' list")
+            for entry in entries:
+                if not isinstance(entry, dict) or not entry.get("name"):
+                    continue
+                community.append(
+                    {
+                        "name": str(entry["name"]),
+                        "source": "community",
+                        "module": str(entry.get("module") or ""),
+                        "description": str(entry.get("description") or ""),
+                        "homepage": str(entry.get("homepage") or ""),
+                        "version_pin": str(entry.get("version_pin") or ""),
+                    }
+                )
+        except Exception as exc:
+            registry_error = str(exc)
+    result = {
+        "builtin": builtin,
+        "registry_url": manifest_url,
+        "community": community,
+        "error": registry_error,
+        "schema_version": 1,
+        "install_note": "Community adapters load through the normal custom-adapter trust gate.",
+    }
+
+    def render(data: dict) -> None:
+        table(
+            ["harness", "source", "installed", "binary"],
+            [
+                [
+                    row["name"],
+                    row.get("source", "builtin"),
+                    row.get("installed", "no"),
+                    row.get("binary", ""),
+                ]
+                for row in data["builtin"] + data["community"]
+            ],
+            caption=f"Community registry: {data['registry_url'] or 'not configured'}",
+        )
+        if data["error"]:
+            warn(f"registry fetch failed: {data['error']}")
+
+    emit(context, result, human_renderer=render)
+
+
 # ---------------------------------------------------------------------------
 # burrow completion
 # ---------------------------------------------------------------------------
-@app.command("completion")
+@app.command("completion", hidden=True)
 def completion(
     ctx: typer.Context,
     shell: Annotated[

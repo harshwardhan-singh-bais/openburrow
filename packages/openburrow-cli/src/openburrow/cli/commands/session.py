@@ -11,7 +11,7 @@ event to every other part of the system.
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -93,6 +93,10 @@ def start(
     branch: Annotated[str, typer.Option("--branch", help="Branch for the session.")] = "",
     base: Annotated[str, typer.Option("--base", help="Base branch.")] = "",
     tags: Annotated[str, typer.Option("--tags", help="Comma-separated labels.")] = "",
+    extra_branch: Annotated[
+        list[str] | None,
+        typer.Option("--extra-branch", help="Additional branch this session spans (repeatable)."),
+    ] = None,
 ) -> None:
     """Start a session and bring up its lanes.
 
@@ -105,19 +109,18 @@ def start(
     specs: list[dict] | None = None
     if lanes:
         specs = []
-        for index, spec in enumerate(part.strip() for part in lanes.split(",") if part.strip()):
+        for spec in (part.strip() for part in lanes.split(",") if part.strip()):
             bits = spec.split(":")
             specs.append(
                 {
                     "name": bits[0],
                     "harness": bits[1] if len(bits) > 1 else "mock",
-                    "role": bits[2]
-                    if len(bits) > 2
-                    else ("implementer" if index == 0 else "reviewer"),
+                    # No role means a blank peer; a role is an opt-in label.
+                    "role": bits[2] if len(bits) > 2 else "peer",
                 }
             )
     elif harness:
-        specs = [{"name": f"{harness}-1", "harness": harness, "role": "implementer"}]
+        specs = [{"name": f"{harness}-1", "harness": harness, "role": "peer"}]
 
     payload = {
         "name": name,
@@ -125,6 +128,7 @@ def start(
         "branch": branch,
         "base_branch": base,
         "tags": [t.strip() for t in tags.split(",") if t.strip()],
+        "extra_branches": list(extra_branch or []),
         "lanes": specs,
     }
 
@@ -198,8 +202,13 @@ def show(
             section("Lanes")
             for lane in lanes_data:
                 console.print("  " + lane_line(lane))
-                a2a = lane.get("a2a_endpoint")
-                card = lane.get("agent_card_url")
+                dead = str(lane.get("status") or "") in _DEAD_LANE_STATES
+                error = (lane.get("metadata") or {}).get("last_error")
+                if dead and error:
+                    console.print(f"     [red]error: {error}[/red]")
+                # A dead lane's A2A address is not serving; printing it reads as live.
+                a2a = None if dead else lane.get("a2a_endpoint")
+                card = None if dead else lane.get("agent_card_url")
                 if a2a:
                     console.print(f"     [dim]a2a:  {a2a}[/dim]")
                 if card:
@@ -210,6 +219,23 @@ def show(
             info("no lanes are currently running")
 
     emit(context, data, human_renderer=render)
+
+
+_DEAD_LANE_STATES = {"crashed", "stopped"}
+
+
+async def _dead_lane(client: Any, session: str, lane: str) -> str | None:
+    """The lane's error if it is no longer running, else ``None``."""
+    try:
+        lanes = await client.call("lane.status", session=session)
+    except Exception:
+        return None  # a status hiccup must not end a wait that may still succeed
+    match = next((x for x in lanes if lane in (x.get("name"), x.get("id"))), None)
+    if match is None:
+        return "the lane is no longer running"
+    if str(match.get("status") or "") in _DEAD_LANE_STATES:
+        return str((match.get("metadata") or {}).get("last_error") or match.get("status"))
+    return None
 
 
 @app.command("watch")
@@ -274,8 +300,11 @@ def lane_start(
     name: Annotated[str, typer.Option("--name", "-n", help="Lane name.")] = "",
     harness: Annotated[str, typer.Option("--harness", "-H", help="Harness to run.")] = "",
     role: Annotated[
-        str, typer.Option("--role", "-r", help="implementer|reviewer|coordinator|observer.")
-    ] = "implementer",
+        str,
+        typer.Option(
+            "--role", "-r", help="Optional label: peer (default)|implementer|reviewer|observer."
+        ),
+    ] = "peer",
     owner: Annotated[str, typer.Option("--owner", help="Human who owns this lane.")] = "",
     claims: Annotated[
         str,
@@ -392,6 +421,7 @@ def ask(
             lane=lane,
             prompt=message,
             by=context.config().settings.governance_human_id,
+            wait=wait,
         )
     )
 
@@ -399,27 +429,49 @@ def ask(
         emit(context, data, human_renderer=lambda _d: success(f"delivered to {lane}"))
         return
 
+    task_id = str(data.get("task_id") or "")
     info(f"waiting up to {timeout:.0f}s for a reply from {lane}…")
-    deadline = asyncio.get_event_loop_policy().get_event_loop().time() + timeout
 
-    async def poll() -> dict | None:
+    async def poll() -> dict:
+        import time as _time
+
+        deadline = _time.monotonic() + timeout
+        terminal = {"completed", "failed", "canceled", "rejected"}
+        polls = 0
         while True:
+            polls += 1
+            # Every ~2s, check the lane itself: a harness that crashed will never
+            # answer, and waiting out the full timeout only hides that.
+            if polls % 4 == 1:
+                dead = await _dead_lane(client, session, lane)
+                if dead is not None:
+                    return {"replied": False, "task_id": task_id, "lane_error": dead}
             tasks = await client.call("task.list", session=session)
-            blocked = [t for t in tasks if t.get("state") in {"input_required", "auth_required"}]
-            if not blocked:
-                return {"replied": True, "tasks": tasks}
-            if asyncio.get_running_loop().time() > deadline:
-                return {"replied": False, "waiting_on": blocked}
-            await asyncio.sleep(1.0)
+            mine = next((t for t in tasks if task_id and t.get("id") == task_id), None)
+            if mine is not None and mine.get("state") in terminal:
+                return {"replied": mine.get("state") == "completed", "task": mine}
+            if task_id and mine is None:
+                got = await client.call("task.get", task=task_id)
+                if got and got.get("state") in terminal:
+                    return {"replied": got.get("state") == "completed", "task": got}
+            if _time.monotonic() > deadline:
+                return {"replied": False, "task_id": task_id}
+            await asyncio.sleep(0.5)
 
     result = asyncio.run(poll())
     emit(
         context,
         result,
         human_renderer=lambda d: (
-            success("lane replied") if d.get("replied") else warn("timed out waiting for a reply")
+            success("lane replied")
+            if d.get("replied")
+            else failure(f"lane stopped: {d['lane_error']}")
+            if d.get("lane_error")
+            else warn("timed out waiting for a reply")
         ),
     )
+    if result.get("lane_error"):
+        raise typer.Exit(1)
 
 
 # ---------------------------------------------------------------------------

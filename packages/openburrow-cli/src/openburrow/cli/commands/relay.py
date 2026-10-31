@@ -17,6 +17,7 @@ from typing import Annotated, Any
 
 import typer
 
+from openburrow.cli.commands.account import account_request, load_account
 from openburrow.cli.context import CliContext
 from openburrow.cli.output import emit, info, success, warn
 
@@ -69,7 +70,12 @@ def _write_saved(context: CliContext, data: dict[str, Any]) -> Path:
 @app.command("join")
 def join(
     ctx: typer.Context,
-    invite: Annotated[str, typer.Option("--invite", "-i", help="Invite token from a room owner.")],
+    invite: Annotated[
+        str, typer.Option("--invite", "-i", help="Invite token from a room owner.")
+    ] = "",
+    room: Annotated[
+        str, typer.Option("--room", "-r", help="A room your account is in (after `burrow login`).")
+    ] = "",
     url: Annotated[
         str,
         typer.Option("--url", "-u", help="Relay base URL, e.g. https://relay.example.com"),
@@ -81,10 +87,13 @@ def join(
     name: Annotated[str, typer.Option("--name", help="Display name.")] = "",
     ledger_ref: Annotated[str, typer.Option("--ledger-ref", help="Delegation ledger id.")] = "",
 ) -> None:
-    """Redeem an invite and save this machine's room membership."""
+    """Join a room: with your account (`--room`) or with an invite (`--invite`)."""
     import httpx
 
     context: CliContext = ctx.obj
+    if room or not invite:
+        _join_with_account(context, room)
+        return
     saved = _read_saved(context)
     base = _http_base(
         url or str(saved.get("http_url") or "") or os.environ.get("OPENBURROW_RELAY_HTTP_URL", "")
@@ -115,14 +124,14 @@ def join(
         warn(f"relay refused the invite ({response.status_code}): {response.text[:300]}")
         raise typer.Exit(code=1)
     payload = response.json()
-    room = payload.get("room") or {}
+    joined = payload.get("room") or {}
     data = {
         "url": _ws_base(base),
         "http_url": base,
         "token": payload.get("token") or "",
-        "room": str(room.get("id") or ""),
-        "repo_slug": str(room.get("repo_slug") or ""),
-        "room_name": str(room.get("name") or ""),
+        "room": str(joined.get("id") or ""),
+        "repo_slug": str(joined.get("repo_slug") or ""),
+        "room_name": str(joined.get("name") or ""),
         "subject": identity,
         "display_name": name or identity,
         "role": str((payload.get("member") or {}).get("role") or ""),
@@ -142,6 +151,39 @@ def join(
     emit(context, data, human_renderer=render)
 
 
+def _join_with_account(context: CliContext, room: str) -> None:
+    """Save a room token minted for the signed-in account."""
+    account = load_account()
+    if not account:
+        warn("pass --invite, or sign in with `burrow login` and pass --room")
+        raise typer.Exit(code=2)
+    if not room:
+        rooms = account_request("GET", "").get("rooms") or []
+        if len(rooms) != 1:
+            names = ", ".join(f"{r['id']} ({r['name']})" for r in rooms) or "none yet"
+            warn(f"pick a room with --room: {names}")
+            raise typer.Exit(code=2)
+        room = str(rooms[0]["id"])
+    minted = account_request("POST", f"/rooms/{room}/token")
+    user = account.get("user") or {}
+    data = {
+        "url": _ws_base(account["relay"]),
+        "http_url": account["relay"],
+        "token": minted["token"],
+        "room": minted["room"],
+        "subject": str(user.get("subject") or ""),
+        "display_name": str(user.get("name") or user.get("email") or ""),
+        "role": minted["role"],
+        "account": True,
+    }
+    path = _write_saved(context, data)
+    emit(
+        context,
+        {k: v for k, v in data.items() if k != "token"},
+        human_renderer=lambda _: success(f"joined room {data['room']} as {data['role']} ({path})"),
+    )
+
+
 @app.command("invite")
 def invite(
     ctx: typer.Context,
@@ -152,11 +194,17 @@ def invite(
         int, typer.Option("--max-uses", help="How many times it can be redeemed.")
     ] = 1,
     label: Annotated[str, typer.Option("--label", help="Optional label for the invite.")] = "",
+    email: Annotated[
+        str, typer.Option("--email", help="Invite this person by email (needs `burrow login`).")
+    ] = "",
 ) -> None:
     """Mint an invite for someone else to join your room."""
     import httpx
 
     context: CliContext = ctx.obj
+    if email:
+        _invite_by_email(context, room, email, role, days)
+        return
     saved = _read_saved(context)
     base = str(saved.get("http_url") or "")
     token = str(saved.get("token") or "")
@@ -189,6 +237,23 @@ def invite(
         )
 
     emit(context, payload, human_renderer=render)
+
+
+def _invite_by_email(context: CliContext, room: str, email: str, role: str, days: int) -> None:
+    room_id = room or str(_read_saved(context).get("room") or "")
+    if not room_id:
+        warn("pass --room (see `burrow whoami`)")
+        raise typer.Exit(code=2)
+    sent = account_request(
+        "POST", f"/rooms/{room_id}/invites", json_body={"email": email, "role": role, "days": days}
+    )
+
+    def render(row: dict[str, Any]) -> None:
+        success(f"invite for {email} ({role}):")
+        typer.echo(str(row.get("url") or row.get("token")))
+        info("send them the link; only an account with that email can accept it")
+
+    emit(context, sent, human_renderer=render)
 
 
 @app.command("status")

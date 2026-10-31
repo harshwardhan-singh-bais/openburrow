@@ -518,4 +518,26 @@ def _latest_session(client: IpcClient) -> str:
     return str(sessions[0]["id"])
 
 
+@app.command("verify-share")
+def verify_share(
+    ctx: typer.Context,
+    bundle: Annotated[str, typer.Argument(help="Exported reel bundle directory.")],
+    token: Annotated[str, typer.Option("--token", help="Signed share token.")],
+    org: Annotated[str, typer.Option("--org", help="Viewer organisation, for scoping.")] = "",
+) -> None:
+    """Verify a signed share link's signature, expiry and org scope (items 152/153)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    data = asyncio.run(client.call("reel.verify_share", bundle=bundle, token=token, org=org))
+    emit(
+        context,
+        data,
+        human_renderer=lambda d: (
+            success(f"valid until {d.get('expires_at')}")
+            if d.get("valid")
+            else failure(f"invalid: {d.get('reason', '')}")
+        ),
+    )
+
+
 __all__ = ["app"]

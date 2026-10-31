@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from typing import Annotated
 
@@ -32,6 +33,105 @@ from openburrow.daemon.ipc import IpcClient
 from openburrow.governance import PolicyGate
 
 app = typer.Typer(help="Audit, approvals, and policy enforcement.", no_args_is_help=True)
+
+
+@app.command("secrets")
+def secrets_scan(
+    ctx: typer.Context,
+    staged: Annotated[
+        bool,
+        typer.Option("--staged", help="Scan files staged for commit (used by the git hook)."),
+    ] = False,
+    paths: Annotated[
+        list[Path] | None,
+        typer.Argument(help="Files to scan. With --staged, the index content is scanned instead."),
+    ] = None,
+) -> None:
+    """Scan files for secrets before they are committed (roadmap item 247).
+
+    ``secrets_scan_before_commit`` installs a pre-commit hook that calls this
+    command with ``--staged``. Scanning the index rather than the working tree
+    is deliberate: a developer who staged a secret and then edited it locally
+    would otherwise pass the hook and still commit the secret.
+    """
+    from openburrow.core.paths import find_repo_root_or_none
+    from openburrow.governance import scan_for_secrets
+
+    context: CliContext = ctx.obj
+    root = find_repo_root_or_none() or Path.cwd()
+    findings: list[dict[str, object]] = []
+    scanned = 0
+
+    if staged:
+        try:
+            listed = subprocess.run(  # noqa: S603 - fixed git command
+                [  # noqa: S607 - git is required by the repository contract
+                    "git",
+                    "-C",
+                    str(root),
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "--diff-filter=ACM",
+                    "-z",
+                ],
+                capture_output=True,
+                check=True,
+                timeout=30,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            console.print(f"error: could not list staged files: {exc}")
+            raise typer.Exit(code=2) from None
+        names = [name for name in listed.decode("utf-8", "replace").split("\x00") if name]
+        for name in names:
+            try:
+                content = subprocess.run(  # noqa: S603 - fixed git command
+                    ["git", "-C", str(root), "show", f":{name}"],  # noqa: S607
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            scanned += 1
+            text = content.decode("utf-8", "replace")
+            matches = scan_for_secrets(text)
+            if matches:
+                findings.append({"path": name, "matches": matches})
+    else:
+        for path in paths or []:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                findings.append({"path": str(path), "matches": [f"unreadable: {exc}"]})
+                continue
+            scanned += 1
+            matches = scan_for_secrets(text)
+            if matches:
+                findings.append({"path": str(path), "matches": matches})
+
+    payload = {"scanned": scanned, "findings": findings, "clean": not findings}
+
+    def render(result: dict) -> None:
+        # ASCII-only on purpose: git hooks run with stdout redirected, and on
+        # legacy Windows code pages the tick/box glyphs raise UnicodeEncodeError
+        # before the hook can even return its exit code.
+        console.print(
+            f"Secret scan: {result['scanned']} file(s), {len(result['findings'])} finding(s)"
+        )
+        if result["findings"]:
+            for item in result["findings"]:
+                matches = ", ".join(str(m) for m in item["matches"])
+                console.print(f"  {item['path']}: {matches}")
+            console.print("commit blocked: remove the secret or use a redacted placeholder")
+        else:
+            console.print("no secrets found")
+
+    emit(context, payload, human_renderer=render)
+    if findings:
+        raise typer.Exit(code=1)
+
+
 approvals_app = typer.Typer(help="Respond to pending approvals.", no_args_is_help=True)
 policy_app = typer.Typer(help="Inspect and test the policy gate.", no_args_is_help=True)
 app.add_typer(approvals_app, name="approvals")
@@ -75,6 +175,41 @@ def scorecard(
                 for name, family in families.items()
             ],
             caption=result.get("note", ""),
+        )
+
+    emit(context, data, human_renderer=render)
+
+
+@app.command("delegations")
+def delegations(
+    ctx: typer.Context,
+    session: Annotated[str, typer.Argument(help="Session id or name.")] = "",
+) -> None:
+    """Who may ask whose agent to do what: the delegation ledger for a session."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    session_id = session or _latest_session(client)
+    data = asyncio.run(client.call("delegation.list", session=session_id))
+
+    def render(result: dict) -> None:
+        rows = result.get("delegations") or []
+        section("Delegations")
+        if not rows:
+            info("No delegation has been granted in this session.")
+            return
+        table(
+            ["from", "to", "scope", "status", "trust", "authorized by"],
+            [
+                [
+                    str((row.get("delegator") or {}).get("identity", "")),
+                    str((row.get("delegatee") or {}).get("identity", "")),
+                    truncate(", ".join(row.get("scope") or []), 28),
+                    str(row.get("status", "")),
+                    str(row.get("trust_boundary", "")),
+                    truncate(str(row.get("authorized_by", "")), 18),
+                ]
+                for row in rows
+            ],
         )
 
     emit(context, data, human_renderer=render)

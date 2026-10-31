@@ -363,6 +363,9 @@ def plan_edit(
     add: Annotated[str, typer.Option("--add", help="Add a step with this title.")] = "",
     depends_on: Annotated[str, typer.Option("--depends-on", help="Comma-separated step ids.")] = "",
     remove: Annotated[str, typer.Option("--remove", help="Remove a step by id.")] = "",
+    parent: Annotated[str, typer.Option("--parent", help="Parent step id for a sub-step.")] = "",
+    assignee: Annotated[str, typer.Option("--assignee", help="Lane to assign the step to.")] = "",
+    rollback: Annotated[int, typer.Option("--rollback", help="Restore this plan version.")] = 0,
 ) -> None:
     """Edit the plan directly, as a human.
 
@@ -374,6 +377,15 @@ def plan_edit(
     client = asyncio.run(context.require_daemon())
     session_id = session or _latest_session(client)
 
+    if rollback:
+        data = asyncio.run(client.call("plan.rollback", session=session_id, version=rollback))
+        emit(
+            context,
+            data,
+            human_renderer=lambda d: success(f"rolled back to plan version {d.get('version')}"),
+        )
+        return
+
     if add:
         data = asyncio.run(
             client.call(
@@ -381,6 +393,8 @@ def plan_edit(
                 session=session_id,
                 title=add,
                 depends_on=[d.strip() for d in depends_on.split(",") if d.strip()],
+                parent_step_id=parent,
+                assignee_lane=assignee,
             )
         )
         emit(
@@ -496,6 +510,100 @@ def _latest_session(client: IpcClient) -> str:
         failure("no open sessions")
         raise typer.Exit(code=1)
     return str(sessions[0]["id"])
+
+
+# ---------------------------------------------------------------------------
+# burrow coordination delegate / review
+# ---------------------------------------------------------------------------
+@app.command("delegate")
+def delegate(
+    ctx: typer.Context,
+    to_lane: Annotated[str, typer.Argument(help="Lane that receives the delegated task.")],
+    instruction: Annotated[str, typer.Argument(help="What the delegatee should do.")],
+    session: Annotated[str, typer.Option("--session", "-s", help="Session id or name.")] = "",
+    from_lane: Annotated[
+        str, typer.Option("--from", help="Delegating lane (defaults to first).")
+    ] = "",
+    scope: Annotated[
+        str, typer.Option("--scope", help="Comma-separated capabilities, e.g. read:src/**,inform:*")
+    ] = "",
+    purpose: Annotated[str, typer.Option("--purpose", help="Why the delegation exists.")] = "",
+    parent: Annotated[str, typer.Option("--parent", help="Parent delegation id.")] = "",
+    transferable: Annotated[
+        bool, typer.Option("--transferable", help="Allow re-delegation.")
+    ] = False,
+    authorized_by: Annotated[str, typer.Option("--by", help="Human authorizing it.")] = "",
+) -> None:
+    """Delegate a task with an explicit, bounded authority scope (items 43/180)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    session_id = session or _latest_session(client)
+    from_id = from_lane
+    if not from_id:
+        lanes = asyncio.run(client.call("lane.status", session=session_id))
+        if not lanes:
+            failure("no running lanes to delegate from")
+            raise typer.Exit(code=1)
+        from_id = str(lanes[0].get("name") or lanes[0].get("id") or "")
+    data = asyncio.run(
+        client.call(
+            "delegation.create",
+            session=session_id,
+            from_lane=from_id,
+            to_lane=to_lane,
+            instruction=instruction,
+            scope=[x.strip() for x in scope.split(",") if x.strip()],
+            purpose=purpose,
+            parent_delegation=parent,
+            transferable=transferable,
+            authorized_by=authorized_by,
+        )
+    )
+    emit(
+        context,
+        data,
+        human_renderer=lambda d: (
+            success(f"delegated task {d.get('task_id')} ({d.get('delegation_id')})")
+            if d.get("allowed")
+            else failure(f"delegation refused: {d.get('reason', '')}")
+        ),
+    )
+
+
+@app.command("review")
+def review(
+    ctx: typer.Context,
+    reviewer: Annotated[str, typer.Argument(help="Reviewing lane id or name.")],
+    session: Annotated[str, typer.Option("--session", "-s", help="Session id or name.")] = "",
+    diff: Annotated[str, typer.Option("--diff", help="Diff or proposal text to review.")] = "",
+    step: Annotated[str, typer.Option("--step", help="Plan step whose diff is reviewed.")] = "",
+    from_lane: Annotated[str, typer.Option("--from", help="Proposing lane.")] = "",
+    decision: Annotated[str, typer.Option("--decision", help="accept|reject|counter.")] = "accept",
+    requested_change: Annotated[
+        str, typer.Option("--requested-change", help="Feedback when decision=counter.")
+    ] = "",
+) -> None:
+    """Review a diff with an ACP propose/accept/reject/counter exchange (item 44)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    session_id = session or _latest_session(client)
+    data = asyncio.run(
+        client.call(
+            "review.request",
+            session=session_id,
+            reviewer=reviewer,
+            from_lane=from_lane,
+            diff=diff,
+            step=step,
+            decision=decision,
+            requested_change=requested_change,
+        )
+    )
+    emit(
+        context,
+        data,
+        human_renderer=lambda d: success(f"review outcome: {d.get('outcome')}"),
+    )
 
 
 __all__ = ["app", "plan_app"]

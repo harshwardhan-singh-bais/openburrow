@@ -32,6 +32,7 @@ from openburrow.cli.output import (
     state,
     success,
     table,
+    warn,
 )
 from openburrow.daemon.ipc import IpcClient
 
@@ -58,11 +59,12 @@ def brain_list(
     stale: Annotated[
         bool, typer.Option("--stale", help="Include entries whose anchor is superseded.")
     ] = False,
+    query: Annotated[str, typer.Option("--query", "-q", help="Keyword search.")] = "",
 ) -> None:
     """List Brain entries."""
     context: CliContext = ctx.obj
     client = asyncio.run(context.require_daemon())
-    entries = asyncio.run(client.call("brain.list", path=path, active_only=not stale))
+    entries = asyncio.run(client.call("brain.list", path=path, active_only=not stale, query=query))
 
     def render(data: list[dict]) -> None:
         if not data:
@@ -135,6 +137,24 @@ def brain_retire(
     emit(context, data, human_renderer=lambda _d: success("entry retired"))
 
 
+@brain_app.command("import-agents")
+def brain_import_agents(
+    ctx: typer.Context,
+    session: Annotated[str, typer.Option("--session", "-s", help="Session id or name.")] = "",
+) -> None:
+    """Seed Brain entries from the repository's AGENTS.md (item 108)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    data = asyncio.run(client.call("brain.import_agents", session=session))
+    emit(
+        context,
+        data,
+        human_renderer=lambda d: success(
+            f"imported {d.get('imported', 0)} of {d.get('candidates', 0)} AGENTS.md entries"
+        ),
+    )
+
+
 @brain_app.command("export")
 def brain_export(
     ctx: typer.Context,
@@ -205,6 +225,39 @@ def brain_refresh_stale(
     emit(context, data, human_renderer=render)
 
 
+@brain_app.command("doc")
+def brain_doc(
+    ctx: typer.Context,
+    session: Annotated[str, typer.Option("--session", "-s", help="Session id or name.")] = "",
+) -> None:
+    """Fetch the live CRDT projection of Brain, plan, and claims (item 240)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    session_id = session or _latest_session(client)
+    data = asyncio.run(client.call("brain.doc", session=session_id))
+
+    def render(result: dict) -> None:
+        if not result.get("enabled"):
+            info("CRDT projection disabled (crdt_enabled is off)")
+            return
+        if not result.get("available"):
+            warn(f"CRDT projection unavailable: {result.get('reason', 'unknown')}")
+            return
+        counts = result.get("counts") or {}
+        section("Brain document")
+        print_kv(
+            {
+                "session": short_id(str(result.get("session", "")), 14),
+                "brain entries": counts.get("brain", 0),
+                "plan steps": counts.get("plan", 0),
+                "claims": counts.get("claims", 0),
+                "yjs update bytes": len(str(result.get("update_b64", ""))),
+            }
+        )
+
+    emit(context, data, human_renderer=render)
+
+
 @brain_app.command("diff")
 def brain_diff(
     ctx: typer.Context,
@@ -240,12 +293,13 @@ def lessons_list(
     ctx: typer.Context,
     session: Annotated[str, typer.Option("--session", "-s", help="Session id or name.")] = "",
     scope: Annotated[str, typer.Option("--scope", help="session|repo|org.")] = "",
+    query: Annotated[str, typer.Option("--query", "-q", help="Keyword search.")] = "",
 ) -> None:
     """List live lessons, attributed to the lane that discovered them."""
     context: CliContext = ctx.obj
     client = asyncio.run(context.require_daemon())
     session_id = session or _latest_session(client)
-    lessons = asyncio.run(client.call("lessons.list", session=session_id, scope=scope))
+    lessons = asyncio.run(client.call("lessons.list", session=session_id, scope=scope, query=query))
 
     def render(data: list[dict]) -> None:
         if not data:

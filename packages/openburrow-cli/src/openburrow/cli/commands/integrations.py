@@ -71,4 +71,26 @@ def test_notify(
     emit(context, result, human_renderer=render)
 
 
+@app.command("verify")
+def verify_inbound(
+    ctx: typer.Context,
+    body: Annotated[str, typer.Option("--body", help="Raw request body.")],
+    signature: Annotated[str, typer.Option("--signature", help="Signature header value.")],
+    secret: Annotated[str, typer.Option("--secret", help="Webhook secret override.")] = "",
+) -> None:
+    """Verify an inbound webhook signature before acting on it (item 229)."""
+    context: CliContext = ctx.obj
+    client = asyncio.run(context.require_daemon())
+    data = asyncio.run(client.call("webhook.verify", body=body, signature=signature, secret=secret))
+    emit(
+        context,
+        data,
+        human_renderer=lambda d: (
+            success("signature valid")
+            if d.get("valid")
+            else warn("signature invalid — do not act on this payload")
+        ),
+    )
+
+
 __all__ = ["app"]

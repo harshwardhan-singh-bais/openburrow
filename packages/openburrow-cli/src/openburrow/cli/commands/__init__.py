@@ -18,6 +18,7 @@ why ``burrow --help`` stays fast.
 """
 
 from openburrow.cli.commands import (
+    account,
     auth,
     chat,
     coordination,
@@ -31,10 +32,12 @@ from openburrow.cli.commands import (
     radar,
     relay,
     session,
+    web,
     workspace,
 )
 
 __all__ = [
+    "account",
     "auth",
     "chat",
     "coordination",
@@ -48,5 +51,6 @@ __all__ = [
     "radar",
     "relay",
     "session",
+    "web",
     "workspace",
 ]

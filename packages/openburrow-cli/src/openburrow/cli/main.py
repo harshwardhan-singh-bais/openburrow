@@ -125,6 +125,8 @@ EPILOG = """\
   burrow open claude-code    open your agent in the room
   burrow chat read -f        watch the room
   burrow chat post "hi"      talk in the room
+  burrow web                 open the dashboard in your browser
+  burrow login               sign in (Google or GitHub) for teams
   burrow relay invite        invite someone on another machine
   burrow doctor              check what is installed
 
@@ -279,7 +281,10 @@ app.add_typer(commands.knowledge.app, name="knowledge", hidden=True)
 app.add_typer(commands.observability.app, name="observability", hidden=True)
 app.add_typer(commands.radar.app, name="radar", hidden=True)
 app.add_typer(commands.integrations.app, name="hook", hidden=True)
-app.add_typer(commands.auth.app, name="login", hidden=True)
+app.add_typer(commands.auth.app, name="login")
+app.command("web")(commands.web.web)
+app.command("logout")(commands.account.logout)
+app.command("whoami")(commands.account.whoami)
 
 
 # --------------------------------------------------------------------------

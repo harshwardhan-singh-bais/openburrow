@@ -31,7 +31,7 @@ from typing import Any
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Header, RichLog, Static
+from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static
 
 from openburrow.cli.context import short_id, truncate
 
@@ -80,6 +80,61 @@ _LANE_COLUMNS: tuple[tuple[str, str, int | None], ...] = (
 )
 
 
+#: Bus events shown in the room pane rather than the bus feed. The same filter
+#: ``burrow chat read`` uses, so the two always show the same conversation.
+CHAT_EVENTS = frozenset({"bus.message.sent", "chat.held", "chat.loop_stopped"})
+
+SAY_PLACEHOLDER = "Say something (@name, @group, @all) or /fan /task /stop /resume /kick /help"
+
+HELP = (
+    "text → the room · /fan [@who…] task → each agent attempts it separately · "
+    "/task title → shared task · /stop, /resume → pause agent chatter · "
+    "/kick name → remove an agent"
+)
+
+
+async def run_line(client: Any, session: str, line: str) -> str:  # noqa: PLR0911 - one flat command switch; a return per command reads best
+    """Run one command-line entry; return a note for the room pane, or ``""``.
+
+    Kept apart from the app so it can be tested without a terminal.
+    """
+    if not line.startswith("/"):
+        await client.call("bus.message", session=session, body=line, recipients=[], lane="")
+        return ""
+    command, _, rest = line[1:].partition(" ")
+    rest = rest.strip()
+    if command == "fan":
+        from openburrow.cli.commands.chat import fan_out
+
+        words = rest.split()
+        to = [w.lstrip("@") for w in words if w.startswith("@")]
+        task = " ".join(w for w in words if not w.startswith("@"))
+        if not task:
+            return "usage: /fan [@agent|@group …] what to build"
+        result = await fan_out(client, session, task, to)
+        agents = result["agents"]
+        return f"fanned out to {', '.join(agents)}" if agents else "no agent matches"
+    if command == "task" and rest:
+        row = await client.call("chat.task_create", session=session, title=rest)
+        return f"task {row.get('id')} added"
+    if command == "stop":
+        await client.call("chat.stop", session=session)
+        return "agent chatter stopped"
+    if command == "resume":
+        await client.call("chat.resume", session=session)
+        return "agent chatter resumed"
+    if command == "kick" and rest:
+        shown = await client.call("session.show", session=session)
+        name = rest.lstrip("@")
+        lanes = shown.get("running_lanes") or []
+        lane = next((row for row in lanes if name in (row.get("name"), row.get("id"))), None)
+        if lane is None:
+            return f"no agent called {name}"
+        await client.call("lane.stop", session=session, lane=lane["id"])
+        return f"{lane.get('name')} removed"
+    return HELP
+
+
 class BurrowTui(App[None]):
     """A live board of one session: its lanes, its bus, and its task load."""
 
@@ -100,10 +155,28 @@ class BurrowTui(App[None]):
         border-title-color: $primary;
     }
 
-    #feed-pane {
+    #right {
         width: 5fr;
+    }
+
+    #chat-pane {
+        height: 3fr;
+        border: round $accent;
+        border-title-color: $accent;
+    }
+
+    #feed-pane {
+        height: 2fr;
         border: round $secondary;
         border-title-color: $secondary;
+    }
+
+    #chat {
+        height: 1fr;
+    }
+
+    #say {
+        height: 3;
     }
 
     #lanes {
@@ -155,9 +228,14 @@ class BurrowTui(App[None]):
             with Vertical(id="lanes-pane") as lanes_pane:
                 lanes_pane.border_title = "lanes"
                 yield DataTable(id="lanes", zebra_stripes=True, cursor_type="row")
-            with Vertical(id="feed-pane") as feed_pane:
-                feed_pane.border_title = "bus"
-                yield RichLog(id="feed", highlight=True, markup=True, wrap=True)
+            with Vertical(id="right"):
+                with Vertical(id="chat-pane") as chat_pane:
+                    chat_pane.border_title = "room"
+                    yield RichLog(id="chat", markup=False, wrap=True)
+                with Vertical(id="feed-pane") as feed_pane:
+                    feed_pane.border_title = "bus"
+                    yield RichLog(id="feed", highlight=True, markup=True, wrap=True)
+        yield Input(placeholder=SAY_PLACEHOLDER, id="say")
         yield Static("connecting…", id="status")
         yield Footer()
 
@@ -166,6 +244,21 @@ class BurrowTui(App[None]):
         for key, heading, width in _LANE_COLUMNS:
             table.add_column(heading, key=key, width=width)
         self.run_worker(self._poll_loop(), name="poll", exclusive=True)
+        self.query_one("#say", Input).focus()
+
+    # --- the command line ---------------------------------------------------
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        line = event.value.strip()
+        event.input.value = ""
+        if not line:
+            return
+        try:
+            note = await run_line(self._client, self._session_id, line)
+        except Exception as exc:  # a refused command is content, like a failed poll
+            note = f"error: {truncate(str(exc), 120)}"
+        if note:
+            self.query_one("#chat", RichLog).write(f"» {note}")
+        self._force_refresh = True
 
     # --- actions ----------------------------------------------------------
     def action_refresh_now(self) -> None:
@@ -265,10 +358,15 @@ class BurrowTui(App[None]):
         if not events:
             return
         feed = self.query_one("#feed", RichLog)
+        chat = self.query_one("#chat", RichLog)
         for event in events:
             seq = int(event.get("seq") or 0)
             self._since_seq = max(self._since_seq, seq)
             kind = str(event.get("event_type") or event.get("type") or "event")
+            if kind in CHAT_EVENTS:
+                # Plain text: chat is written by agents and must not be read as markup.
+                chat.write(str(event.get("summary") or ""))
+                continue
             lane = event.get("lane_id")
             lane_part = f" [cyan]{short_id(str(lane), 10)}[/cyan]" if lane else ""
             summary = truncate(str(event.get("summary") or ""), 90)
@@ -287,6 +385,10 @@ class BurrowTui(App[None]):
         return head
 
     def _set_status(self, text: str) -> None:
+        # The poll worker can finish a refresh after the screen is torn down on
+        # quit; writing to a widget that is gone must not fail the worker.
+        if self._closing or not self.screen.query("#status"):
+            return
         widget = self.query_one("#status", Static)
         widget.update(text)
         widget.set_class(text.startswith("daemon unreachable"), "-error")
@@ -295,7 +397,7 @@ class BurrowTui(App[None]):
         """Surface a failed poll without killing the dashboard."""
         message = str(exc)
         self._set_status(f"daemon unreachable ({self._failures}x): {truncate(message, 80)}")
-        if self._failures in {1, 10}:
+        if self._failures in {1, 10} and self.screen.query("#feed"):
             self.query_one("#feed", RichLog).write(
                 f"[bold red]poll failed[/bold red] [dim]({self._failures})[/dim] {truncate(message, 120)}"
             )

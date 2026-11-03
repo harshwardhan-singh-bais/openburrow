@@ -19,6 +19,8 @@ const isStatic = process.env.OPENBURROW_WEB_STATIC === "1";
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  // Advertising the framework and version only helps someone pick an exploit.
+  poweredByHeader: false,
   ...(isStatic ? { output: "export", images: { unoptimized: true } } : {}),
 
   // The daemon and the relay are separate origins in every real deployment, and
@@ -36,6 +38,16 @@ const nextConfig = {
           // is never something we want, and a permissive CSP for a viewer that
           // renders arbitrary transcripts is how a transcript becomes a script.
           { key: "X-Frame-Options", value: "DENY" },
+          // The CSP itself is per-request (it carries a nonce), so it lives in
+          // src/proxy.ts. These are the static ones.
+          // Browsers ignore HSTS over plain http, so it is harmless on localhost.
+          { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
+          { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+          {
+            key: "Permissions-Policy",
+            value: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+          },
         ],
       },
     ];

@@ -115,13 +115,159 @@ function expandUser(candidate: string): string {
  *
  * `OPENBURROW_REPO_ROOT` wins because the web app is very often started from
  * somewhere that is not the repo — a systemd unit, a container, `next dev` from
- * a parent directory. Guessing from `process.cwd()` without an override is how
- * a dashboard silently shows you a *different* repo's sessions.
+ * a parent directory. Next comes the repo picked in the UI (`pinnedRepo`), then
+ * the newest running daemon.
+ *
+ * The cwd used to win whenever it had a live daemon. `next dev` runs inside the
+ * OpenBurrow checkout, so a developer with a daemon there and a second one in
+ * the repo they were actually testing saw an empty dashboard for the wrong
+ * repo, with nothing on screen saying which repo it was.
  */
 export function resolveRepoRoot(): string {
   const configured = process.env.OPENBURROW_REPO_ROOT?.trim();
   if (configured) return path.resolve(expandUser(configured));
+  const pinned = pinnedRepo();
+  if (pinned) return pinned;
+  // Running daemons first, then the most recently used repo: with nothing
+  // running, the offline panel should name the repo the user was working in,
+  // not wherever `next dev` happened to start.
+  return listRepos()[0]?.root ?? repoRootFromCwd();
+}
 
+export interface RepoChoice {
+  root: string;
+  running: boolean;
+  /** pid-file mtime (ms) of a live daemon, the closest thing to "started at". */
+  startedAt: number | null;
+  /** `burrow.db` mtime (ms): when this repo's room last changed. */
+  lastUsed: number | null;
+}
+
+/**
+ * Every repo the dashboard could show: the registry `burrow init` writes plus
+ * the cwd's repo. Newest running daemon first, then stopped repos by last use.
+ */
+export function listRepos(): RepoChoice[] {
+  const roots = new Map<string, string>();
+  const add = (root: string) => {
+    const resolved = path.resolve(root);
+    // Windows paths are case-insensitive; the pipe digest lowercases too.
+    roots.set(isWindows ? resolved.toLowerCase() : resolved, resolved);
+  };
+  add(repoRootFromCwd());
+  for (const root of registeredRoots()) add(root);
+  return [...roots.values()]
+    .map((root) => {
+      const startedAt = livePidMtime(root);
+      return { root, running: startedAt !== null, startedAt, lastUsed: dbMtime(root) };
+    })
+    .sort(
+      (a, b) =>
+        (b.startedAt ?? -1) - (a.startedAt ?? -1) || (b.lastUsed ?? -1) - (a.lastUsed ?? -1),
+    );
+}
+
+function dbMtime(repoRoot: string): number | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fs = require("node:fs") as typeof NodeFs;
+    return fs.statSync(path.join(/*turbopackIgnore: true*/ repoRoot, ".openburrow", "burrow.db"))
+      .mtimeMs;
+  } catch {
+    return null; // never initialised, or not readable: sorts last
+  }
+}
+
+function pinFile(): string {
+  return path.join(/*turbopackIgnore: true*/ resolveGlobalDir(), "web-repo.json");
+}
+
+/** The repo picked in the UI, if it is still one we know about. */
+export function pinnedRepo(): string | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fs = require("node:fs") as typeof NodeFs;
+    const raw = JSON.parse(fs.readFileSync(pinFile(), "utf8")) as { root?: unknown };
+    if (typeof raw.root !== "string") return null;
+    return findKnownRepo(raw.root);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pin the dashboard to `root`, or clear the pin with `null`.
+ *
+ * Only a repo from `listRepos()` can be pinned: the pin picks which local
+ * socket the bridge dials, so an arbitrary path from a request body must not
+ * reach it. Returns the pinned root, or `null` when `root` is unknown.
+ */
+export function setPinnedRepo(root: string | null): string | null {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require("node:fs") as typeof NodeFs;
+  if (root === null) {
+    fs.rmSync(pinFile(), { force: true });
+    return null;
+  }
+  const known = findKnownRepo(root);
+  if (!known) return null;
+  fs.mkdirSync(path.dirname(pinFile()), { recursive: true });
+  fs.writeFileSync(pinFile(), JSON.stringify({ root: known }), "utf8");
+  return known;
+}
+
+function findKnownRepo(root: string): string | null {
+  const wanted = path.resolve(root);
+  const same = (a: string) => (isWindows ? a.toLowerCase() === wanted.toLowerCase() : a === wanted);
+  return listRepos().find((repo) => same(repo.root))?.root ?? null;
+}
+
+function daemonPidFile(repoRoot: string): string {
+  return path.join(/*turbopackIgnore: true*/ repoRoot, ".openburrow", "burrow.pid");
+}
+
+/**
+ * Whether the pid file names a live process. A crashed daemon leaves its pid
+ * file behind, so existence alone pointed the dashboard at a dead repo.
+ * `process.kill(pid, 0)` sends nothing; it only asks whether the pid exists.
+ */
+function livePidMtime(repoRoot: string): number | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fs = require("node:fs") as typeof NodeFs;
+    const file = daemonPidFile(repoRoot);
+    const pid = Number.parseInt(fs.readFileSync(file, "utf8").trim(), 10);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      // EPERM: alive but owned by someone else -- still running.
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") return null;
+    }
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/** Repos from the registry `burrow init` writes (`~/.openburrow/daemons.json`). */
+function registeredRoots(): string[] {
+  try {
+    // Lazy for the same edge-runtime reason as `existsSyncSafe`.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fs = require("node:fs") as typeof NodeFs;
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(/*turbopackIgnore: true*/ resolveGlobalDir(), "daemons.json"), "utf8"),
+    ) as { repos?: Array<{ root?: string } | string> };
+    return (raw.repos ?? [])
+      .map((entry) => (typeof entry === "string" ? entry : entry.root))
+      .filter((root): root is string => Boolean(root));
+  } catch {
+    return []; // no registry yet, or unreadable: the cwd's repo is still listed
+  }
+}
+
+function repoRootFromCwd(): string {
   // Mirrors `find_repo_root`: prefer an initialised repo, fall back to any VCS
   // marker, so an uninitialised checkout still resolves rather than erroring.
   //

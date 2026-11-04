@@ -40,13 +40,58 @@ export function failFrom(error: unknown): NextResponse {
   if (error instanceof DaemonBridgeError) {
     return fail(error.toResponseBody().error, error.status);
   }
+  // An unexpected error's message can carry file paths, socket names or
+  // upstream text. Log it here; in production the client gets only the code.
+  console.error("openburrow.web.internal", error);
+  const detail = error instanceof Error ? error.message : "the route handler failed";
   return fail(
     {
       code: "openburrow.web.internal",
-      message: error instanceof Error ? error.message : "the route handler failed",
+      message: process.env.NODE_ENV === "production" ? "the route handler failed" : detail,
       context: {},
     },
     500,
+  );
+}
+
+/** 1 MiB: every control-plane body is a small JSON command; anything larger is abuse. */
+export const MAX_BODY_BYTES = 1024 * 1024;
+
+/**
+ * Read a request body as text, refusing more than `MAX_BODY_BYTES`.
+ *
+ * `request.text()` buffers whatever arrives, and a chunked upload has no
+ * Content-Length to check up front, so the cap is enforced while streaming.
+ * Returns `null` when the body is too large.
+ */
+export async function readBodyText(request: Request): Promise<string | null> {
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (declared > MAX_BODY_BYTES) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export function bodyTooLarge(): NextResponse {
+  return fail(
+    {
+      code: "openburrow.web.body_too_large",
+      message: `the request body exceeds ${MAX_BODY_BYTES} bytes`,
+      context: { limit: MAX_BODY_BYTES },
+    },
+    413,
   );
 }
 
@@ -74,7 +119,8 @@ export async function handle<T>(fn: () => Promise<T>): Promise<NextResponse> {
 export async function readJsonBody(
   request: Request,
 ): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: NextResponse }> {
-  const text = await request.text();
+  const text = await readBodyText(request);
+  if (text === null) return { ok: false, response: bodyTooLarge() };
   if (!text.trim()) return { ok: true, value: {} };
 
   try {

@@ -14,7 +14,13 @@
  * the two from drifting.
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 const isStatic = process.env.OPENBURROW_WEB_STATIC === "1";
+// Standalone: a self-contained `server.js` plus the node_modules it needs, which
+// is what the npm package ships so `burrow web` runs without `npm install`.
+const isStandalone = process.env.OPENBURROW_WEB_STANDALONE === "1";
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -22,6 +28,9 @@ const nextConfig = {
   // Advertising the framework and version only helps someone pick an exploit.
   poweredByHeader: false,
   ...(isStatic ? { output: "export", images: { unoptimized: true } } : {}),
+  ...(isStandalone
+    ? { output: "standalone", outputFileTracingRoot: path.dirname(fileURLToPath(import.meta.url)) }
+    : {}),
 
   // The daemon and the relay are separate origins in every real deployment, and
   // a browser will not talk to a WebSocket on a different origin without this

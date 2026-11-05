@@ -18,10 +18,17 @@ const path = require("node:path");
 const args = process.argv.slice(2);
 const isWindows = process.platform === "win32";
 
+// The dashboard ships inside this package (see scripts/bundle-web.mjs); point
+// `burrow web` at it so pip and npm installs serve the same build.
+const bundledWeb = path.join(__dirname, "..", "web", "server.js");
+const webEnv = fs.existsSync(bundledWeb)
+  ? { OPENBURROW_WEB_SERVER: bundledWeb, OPENBURROW_NODE: process.execPath }
+  : {};
+
 function run(command, commandArgs, extraEnv) {
   const result = spawnSync(command, commandArgs, {
     stdio: "inherit",
-    env: { ...process.env, ...(extraEnv || {}) },
+    env: { ...process.env, ...webEnv, ...(extraEnv || {}) },
   });
   if (result.error && result.error.code === "ENOENT") {
     return null;

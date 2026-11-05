@@ -1,7 +1,7 @@
 {
   "name": "openburrow",
   "version": "0.1.0",
-  "description": "OpenBurrow CLI launcher for npm users (the Python package is openburrow-cli).",
+  "description": "OpenBurrow: your coding agents in one group chat. `npx openburrow` runs the burrow CLI and the local dashboard.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -16,10 +16,11 @@
   },
   "files": [
     "bin/burrow.js",
+    "web/",
     "README.md"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20.9"
   },
   "keywords": [
     "agents",
@@ -28,5 +29,8 @@
     "acp",
     "cli",
     "orchestration"
-  ]
+  ],
+  "scripts": {
+    "prepack": "node scripts/bundle-web.mjs"
+  }
 }

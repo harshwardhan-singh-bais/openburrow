@@ -137,6 +137,7 @@ export const SESSION_STATUSES = [
 export type SessionStatus = (typeof SESSION_STATUSES)[number];
 
 export const LANE_ROLES = [
+  "peer",
   "implementer",
   "reviewer",
   "observer",
@@ -182,6 +183,30 @@ export interface Lane {
   stopped_at?: string | null;
   /** Present when the lane crashed. The reason, not a stack trace. */
   last_error?: string | null;
+  // Optional metadata returned by the daemon's full lane dump.
+  role_label?: string;
+  owner_label?: string;
+  base_commit?: string;
+  head_commit?: string;
+  command?: string[];
+  env_passthrough?: string[];
+  agent_card_url?: string;
+  a2a_endpoint?: string;
+  declared_skills?: string[];
+  observed_skills?: string[];
+  trust_boundary?: string;
+  can_delegate?: boolean;
+  transferable?: boolean;
+  authority_scope?: string[];
+  max_runtime_s?: number;
+  idle_timeout_s?: number;
+  tokens_in?: number;
+  tokens_out?: number;
+  cost_usd?: number;
+  restarts?: number;
+  messages_sent?: number;
+  messages_received?: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Session {
@@ -212,6 +237,7 @@ export interface BusEvent {
   /** ULID. Identifies the event; does not order it. */
   id: string;
   created_at: string;
+  priority?: string | null;
   /**
    * Which daemon this came from, when it arrived via the relay. Absent for
    * local events, where there is only one origin.
@@ -228,11 +254,23 @@ export interface A2ATask {
   lane_id?: string | null;
   /** The lane that asked for it, if any. */
   parent_lane_id?: string | null;
-  description: string;
+  requester_lane?: string | null;
+  assignee_lane?: string | null;
+  title?: string | null;
+  description?: string | null;
+  instruction?: string | null;
+  blocking_reason?: string | null;
+  error?: string | null;
+  step_id?: string | null;
+  parent_task_id?: string | null;
   created_at: string;
   updated_at: string;
+  submitted_at?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
   /** Depth in the delegation chain. Governance caps this. */
   delegation_depth?: number;
+  authority_scope?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -292,13 +330,26 @@ export interface Approval {
   id: string;
   session_id: string;
   lane_id?: string | null;
+  task_id?: string | null;
   /** What is being asked for. */
   action: string;
+  action_kind?: string;
+  risk_tier?: string;
+  affected_paths?: string[];
+  preview?: string;
   status: ApprovalStatus;
-  requested_by: string;
+  requested_by?: string;
+  requested_from?: string[];
+  task_owner?: string;
   requested_at: string;
+  expires_at?: string | null;
+  on_timeout?: string;
   decided_by?: string | null;
+  responded_by?: string | null;
   decided_at?: string | null;
+  responded_at?: string | null;
+  edited_action?: string;
+  note?: string | null;
   reason?: string | null;
 }
 

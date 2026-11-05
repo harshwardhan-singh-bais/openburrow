@@ -1,5 +1,6 @@
 import type {
   A2ATask,
+  Approval,
   BusEvent,
   Lane,
   ReelBundle,
@@ -198,12 +199,33 @@ function httpStatusMessage(status: number): string {
 
 export interface DaemonStatus {
   running: boolean;
+  api_version?: string;
+  web_api_version?: string;
   version: string;
   pid: number;
   uptime_s: number;
   endpoint: string;
   repo_root: string;
   requests_served: number;
+  open_sessions?: number;
+  active_lanes?: number;
+  admission_paused?: boolean;
+  paused_reason?: string | null;
+  recovery?: Record<string, unknown>;
+  chaos?: Record<string, unknown>;
+  relay?: {
+    enabled?: boolean;
+    connected?: boolean;
+    room?: string;
+    queued?: number;
+    published?: number;
+    replayed_from_relay?: number;
+    dropped_offline?: number;
+    dropped_chaos?: number;
+  };
+  resources?: Record<string, unknown>;
+  crdt?: { enabled?: boolean; available?: boolean; sessions?: number; error?: string };
+  repos?: Array<{ repo_root: string; endpoint: string; role: string; active: boolean }>;
 }
 
 export interface DaemonHealth {
@@ -215,29 +237,696 @@ export interface DaemonHealth {
     max_delegation_depth: number;
     authority_inheritance: string;
   };
+  recovery?: Record<string, unknown>;
+  notifications?: Record<string, unknown>;
+  chaos?: Record<string, unknown>;
+  resources?: Record<string, unknown>;
+  crdt?: Record<string, unknown>;
+  repos?: Array<Record<string, unknown>>;
+}
+
+export interface PlanStepView {
+  id: string;
+  plan_id?: string;
+  title: string;
+  description?: string;
+  status: string;
+  depends_on?: string[];
+  blocks?: string[];
+  order?: number;
+  owner_lane?: string;
+  original_owner_lane?: string;
+  target_paths?: string[];
+  required_skills?: string[];
+  estimated_effort?: string;
+  task_ids?: string[];
+  artifact_refs?: string[];
+  commit_shas?: string[];
+  parent_step_id?: string;
+}
+
+export interface PlanView {
+  id: string;
+  session_id: string;
+  title: string;
+  description?: string;
+  version: number;
+  status?: string;
+  source?: string;
+  source_lane?: string;
+  approved_by?: string;
+  steps: PlanStepView[];
+}
+
+export interface ClaimView {
+  id: string;
+  session_id: string;
+  lane_id: string;
+  owner?: string;
+  kind?: string;
+  resource: string;
+  patterns?: string[];
+  status?: string;
+  intent?: string;
+  step_id?: string;
+  forced?: boolean;
+  reason?: string;
+}
+
+export interface RoomPeer {
+  identity: string;
+  name: string;
+  harness: string;
+  role: string;
+  status: string;
+  owner: string;
+  session_id?: string;
+  lane_id?: string;
+  local: boolean;
+  presence: "online" | "offline" | "unknown" | string;
+  quiet?: boolean;
+  machine?: string;
+  origin_repo?: string;
+}
+
+export interface RoomTask {
+  id: string;
+  title: string;
+  description?: string;
+  status: string;
+  assignee?: string;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface RoomUsage {
+  room?: string;
+  totals?: { cost_usd?: number; tokens_in?: number; tokens_out?: number };
+  by_agent?: Array<{
+    identity: string;
+    name: string;
+    harness: string;
+    owner: string;
+    status: string;
+    cost_usd: number;
+    tokens_in: number;
+    tokens_out: number;
+    messages_sent: number;
+    messages_received: number;
+  }>;
+  by_person?: Array<{
+    person: string;
+    owner: string;
+    agents: number;
+    cost_usd: number;
+    tokens_in: number;
+    tokens_out: number;
+  }>;
+  remote?: {
+    totals?: Record<string, number>;
+    by_member?: Record<string, Record<string, unknown>>;
+  } | null;
+}
+
+export interface RoomView {
+  peers: { room?: string; relay?: Record<string, unknown>; peers: RoomPeer[] };
+  tasks: RoomTask[];
+  usage: RoomUsage;
+}
+
+export interface DelegationSide {
+  lane_id: string;
+  name: string;
+  identity: string;
+  owner: string;
+}
+
+export interface DelegationRow {
+  id: string;
+  status: string;
+  delegator: DelegationSide;
+  delegatee: DelegationSide;
+  scope: string[];
+  narrowed: boolean;
+  depth: number;
+  purpose: string;
+  task_description: string;
+  trust_boundary: string;
+  authorized_by: string;
+  explicit_consent: boolean;
+  transferable: boolean;
+  parent_delegation_id: string;
+  created_at: string;
+}
+
+export interface GovernanceReport {
+  audit: Record<string, unknown>;
+  scorecard: Record<string, unknown>;
+  delegations?: { session?: string; delegations?: DelegationRow[] };
 }
 
 export const daemon = {
   status: (signal?: AbortSignal) => request<DaemonStatus>("/api/daemon/status", { signal }),
   health: (signal?: AbortSignal) => request<DaemonHealth>("/api/daemon/health", { signal }),
+  pauseAdmission: (paused: boolean, reason = "") =>
+    request<{ paused: boolean; reason: string }>("/api/daemon/pause", {
+      method: "POST",
+      body: { paused, reason },
+    }),
+};
+
+export interface RepoChoice {
+  root: string;
+  running: boolean;
+  startedAt: number | null;
+  lastUsed: number | null;
+}
+
+export interface RepoList {
+  repos: RepoChoice[];
+  current: string;
+  pinned: string | null;
+  from_env: boolean;
+}
+
+export const repos = {
+  list: (signal?: AbortSignal) => request<RepoList>("/api/repos", { signal }),
+  pin: (root: string | null) =>
+    request<{ pinned: string | null }>("/api/repos", { method: "POST", body: { root } }),
 };
 
 export const sessions = {
   list: (openOnly = true, signal?: AbortSignal) =>
     request<Session[]>(`/api/sessions?open_only=${openOnly ? "true" : "false"}`, { signal }),
 
+  create: (body: {
+    name: string;
+    description: string;
+    owner?: string;
+    tags?: string[];
+    lanes?: Array<{ name: string; harness: string; role?: string; owner?: string; claims?: string[] }>;
+  }) =>
+    request<Session>("/api/sessions", {
+      method: "POST",
+      body,
+    }),
+
   show: (sessionId: string, signal?: AbortSignal) =>
     request<{ session: Session; running_lanes: Lane[] }>(
       `/api/sessions/${encodeURIComponent(sessionId)}`,
       { signal },
     ),
+
+  approvals: (sessionId: string, signal?: AbortSignal) =>
+    request<Approval[]>(`/api/sessions/${encodeURIComponent(sessionId)}/approvals`, { signal }),
+
+  respondApproval: (
+    approvalId: string,
+    body: { deny?: boolean; edited_action?: string; note?: string; by?: string },
+  ) =>
+    request<Record<string, unknown>>(`/api/approvals/${encodeURIComponent(approvalId)}/respond`, {
+      method: "POST",
+      body,
+    }),
+
+  sendMessage: (
+    sessionId: string,
+    body: {
+      body: string;
+      sender_human?: string;
+      subject?: string;
+      recipients?: string[];
+      requires_reply?: boolean;
+      priority?: string;
+      intent?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body,
+    }),
+
+  stopAll: (sessionId: string, reason?: string) =>
+    request<{ stopped: string[]; failed: Array<{ lane_id: string; message: string }>; total: number }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/stop-all`,
+      { method: "POST", body: { reason } },
+    ),
+
+  plan: (sessionId: string, signal?: AbortSignal) =>
+    request<PlanView | null>(`/api/sessions/${encodeURIComponent(sessionId)}/plan`, { signal }),
+
+  claims: (sessionId: string, signal?: AbortSignal) =>
+    request<ClaimView[]>(`/api/sessions/${encodeURIComponent(sessionId)}/claims`, { signal }),
+
+  releaseClaim: (sessionId: string, resource: string, reason = "released from dashboard") =>
+    request<{ released: boolean; resource: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/claims/release`,
+      { method: "POST", body: { resource, reason } },
+    ),
+
+  generatePlan: (sessionId: string, description = "", force = false) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/generate`,
+      { method: "POST", body: { description, force } },
+    ),
+
+  resume: (sessionId: string, reason = "manual") =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/resume`, {
+      method: "POST",
+      body: { reason },
+    }),
+
+  requestReview: (
+    sessionId: string,
+    body: {
+      reviewer: string;
+      from_lane?: string;
+      step?: string;
+      diff?: string;
+      decision?: "accept" | "reject" | "counter";
+      requested_change?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/review`, {
+      method: "POST",
+      body,
+    }),
+
+  governance: (sessionId: string, signal?: AbortSignal) =>
+    request<GovernanceReport>(`/api/sessions/${encodeURIComponent(sessionId)}/governance`, {
+      signal,
+    }),
+
+  brain: (sessionId: string, query = "", signal?: AbortSignal) =>
+    request<BrainEntry[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/brain?query=${encodeURIComponent(query)}`,
+      { signal },
+    ),
+
+  addBrain: (
+    sessionId: string,
+    body: {
+      title: string;
+      body?: string;
+      entry_type?: string;
+      anchor_path?: string;
+      anchor_symbol?: string;
+      source_lane?: string;
+      source_harness?: string;
+      tags?: string[];
+    },
+  ) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/brain`, {
+      method: "POST",
+      body,
+    }),
+
+  importAgentsMd: (sessionId: string, path = "") =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/brain/import-agents`,
+      { method: "POST", body: { path } },
+    ),
+
+  brainDiff: (sessionId: string, signal?: AbortSignal) =>
+    request<{ added?: string[]; stale?: string[]; retired?: string[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/brain/diff`,
+      { signal },
+    ),
+
+  brainDoc: (sessionId: string, signal?: AbortSignal) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/brain/doc`, {
+      signal,
+    }),
+
+  retireBrain: (entryId: string, reason = "retired from dashboard") =>
+    request<Record<string, unknown>>(`/api/brain/${encodeURIComponent(entryId)}/retire`, {
+      method: "POST",
+      body: { reason },
+    }),
+
+  lessons: (sessionId: string, query = "", scope = "", signal?: AbortSignal) =>
+    request<LessonEntry[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/lessons?query=${encodeURIComponent(query)}&scope=${encodeURIComponent(scope)}`,
+      { signal },
+    ),
+
+  promoteLesson: (
+    sessionId: string,
+    body: {
+      title: string;
+      body?: string;
+      trigger?: string;
+      remedy?: string;
+      scope?: string;
+      source_lane?: string;
+      source_harness?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/lessons`, {
+      method: "POST",
+      body,
+    }),
+
+  retireLesson: (lessonId: string, reason = "retired from dashboard") =>
+    request<Record<string, unknown>>(`/api/lessons/${encodeURIComponent(lessonId)}/retire`, {
+      method: "POST",
+      body: { reason },
+    }),
+
+  offerHandoff: (
+    sessionId: string,
+    body: { step: string; from_lane?: string; to_lane: string; note?: string },
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/handoffs/offer`,
+      { method: "POST", body },
+    ),
+
+  executeHandoff: (
+    sessionId: string,
+    body: { step: string; to_lane: string; reason?: string; force?: boolean },
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/handoffs/execute`,
+      { method: "POST", body },
+    ),
+
+  assignHuman: (sessionId: string, body: { step: string; teammate: string; reason?: string }) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/handoffs/assign`,
+      { method: "POST", body },
+    ),
+
+  addPlanStep: (
+    sessionId: string,
+    body: {
+      title: string;
+      description?: string;
+      after?: string;
+      depends_on?: string[];
+      target_paths?: string[];
+      owner_lane?: string;
+      estimated_effort?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/add-step`,
+      { method: "POST", body },
+    ),
+
+  removePlanStep: (sessionId: string, step: string) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/remove-step`,
+      { method: "POST", body: { step } },
+    ),
+
+  takeStep: (sessionId: string, step: string, lane: string) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/plan/take`, {
+      method: "POST",
+      body: { step, lane },
+    }),
+
+  rollbackPlan: (sessionId: string, version: number) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/rollback`,
+      { method: "POST", body: { version } },
+    ),
+
+  planDiff: (sessionId: string, version: number, signal?: AbortSignal) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/diff?version=${version}`,
+      { signal },
+    ),
+
+  report: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionReport>(`/api/sessions/${encodeURIComponent(sessionId)}/report`, { signal }),
+
+  standup: (sessionId: string, signal?: AbortSignal) =>
+    request<StandupReport>(`/api/sessions/${encodeURIComponent(sessionId)}/standup`, { signal }),
+
+  recoveryCheckpoints: (sessionId: string, signal?: AbortSignal) =>
+    request<Array<Record<string, unknown>>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recovery/checkpoints`,
+      { signal },
+    ),
+
+  requeueOrphans: (sessionId: string, olderThanS = 60) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recovery/requeue`,
+      { method: "POST", body: { older_than_s: olderThanS } },
+    ),
+
+  resetBreaker: (sessionId: string, harness: string) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recovery/reset`,
+      { method: "POST", body: { harness } },
+    ),
+
+  clearDeadLetter: (sessionId: string, lane: string) =>
+    request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/recovery/reset`,
+      { method: "POST", body: { lane } },
+    ),
+
+  exportBundle: (sessionId: string, signal?: AbortSignal) =>
+    request<Record<string, unknown>>(
+      `/api/export?session=${encodeURIComponent(sessionId)}`,
+      { signal, timeoutMs: 30_000 },
+    ),
+
+  git: (sessionId: string, signal?: AbortSignal) =>
+    request<GitInspect>(`/api/sessions/${encodeURIComponent(sessionId)}/git`, { signal }),
+
+  room: (sessionId: string, signal?: AbortSignal) =>
+    request<RoomView>(`/api/sessions/${encodeURIComponent(sessionId)}/room`, { signal }),
+
+  roomAction: (
+    sessionId: string,
+    body: {
+      action: "task.create" | "task.update" | "quiet" | "stop" | "resume" | "answer" | "fan";
+      /** `fan`: agent names or groups; empty reaches every agent. */
+      to?: string[];
+      title?: string;
+      description?: string;
+      assignee?: string;
+      task?: string;
+      taskAction?: string;
+      status?: string;
+      lane?: string;
+      quiet?: boolean;
+      reason?: string;
+      answer?: string;
+      by?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/room`, {
+      method: "POST",
+      body,
+    }),
+
+  close: (sessionId: string, body: { summary?: string; reason?: string } = {}) =>
+    request<Record<string, unknown>>(`/api/sessions/${encodeURIComponent(sessionId)}/close`, {
+      method: "POST",
+      body,
+    }),
 };
+
+export interface GitCommit {
+  sha: string;
+  short: string;
+  author: string;
+  date: string;
+  subject: string;
+  refs: string;
+}
+
+export interface GitLaneView {
+  lane_id: string;
+  name: string;
+  harness: string;
+  branch: string;
+  base_commit: string;
+  head_commit: string;
+  worktree: string;
+  exists: boolean;
+  status: string[];
+  diffstat: string;
+  current_branch: string;
+  current_head: string;
+}
+
+export interface GitInspect {
+  session_id: string;
+  repo_root: string;
+  branch: string;
+  head: string;
+  commits: GitCommit[];
+  lanes: GitLaneView[];
+}
+
+export const policy = {
+  show: (signal?: AbortSignal) =>
+    request<Record<string, unknown>>("/api/policy", { signal }),
+  check: (body: { command?: string; path?: string; role?: string }) =>
+    request<PolicyCheckResult>("/api/policy/check", { method: "POST", body }),
+};
+
+export const notifications = {
+  test: (body: { session?: string; summary?: string }) =>
+    request<Record<string, unknown>>("/api/notifications/test", { method: "POST", body }),
+};
+
+export const hooks = {
+  list: (signal?: AbortSignal) => request<HookInfo[]>("/api/hooks", { signal }),
+  verifyWebhook: (body: { body: string; signature: string; secret?: string; session?: string }) =>
+    request<Record<string, unknown>>("/api/webhooks/verify", { method: "POST", body }),
+};
+
+export const system = {
+  security: (signal?: AbortSignal) =>
+    request<Record<string, unknown>>("/api/security", { signal }),
+  registry: (signal?: AbortSignal) =>
+    request<{
+      configured: boolean;
+      url: string;
+      adapters: RegistryEntry[];
+      reason?: string;
+    }>("/api/registry", { signal }),
+  logs: (params: { lines?: number; lane?: string } = {}, signal?: AbortSignal) =>
+    request<LogsPayload>(
+      `/api/logs?lines=${params.lines ?? 200}&lane=${encodeURIComponent(params.lane ?? "")}`,
+      { signal },
+    ),
+  feedback: (body: { summary: string; snapshot: Record<string, unknown> }) =>
+    request<{ id: string; path: string; stored: boolean }>("/api/feedback", {
+      method: "POST",
+      body,
+    }),
+  revokeShare: (reelId: string) =>
+    request<{ revoked: boolean; reason?: string }>(
+      `/api/reels/${encodeURIComponent(reelId)}/revoke`,
+      { method: "POST" },
+    ),
+};
+
+export interface ReelSummary {
+  id: string;
+  session_id: string | null;
+  session_name: string | null;
+  duration_s: number | null;
+  lane_count: number | null;
+  event_count: number | null;
+  governance_event_count: number | null;
+  exported_at: string | null;
+  has_static_viewer: boolean;
+  files: number;
+  bytes: number;
+}
+
+export const reelCatalog = {
+  list: (signal?: AbortSignal) =>
+    request<{ reels: ReelSummary[]; directory: string }>("/api/reels", { signal }),
+};
+
+export interface BrainEntry {
+  id: string;
+  entry_type?: string;
+  title: string;
+  body?: string;
+  anchor_path?: string;
+  anchor_symbol?: string;
+  anchor_commit?: string;
+  source_lane?: string;
+  source_harness?: string;
+  source_message_id?: string;
+  promoted_by?: string;
+  tags?: string[];
+  confidence?: number;
+  status?: string;
+  retired_reason?: string;
+  stale?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface LessonEntry {
+  id: string;
+  scope?: string;
+  title: string;
+  body?: string;
+  trigger?: string;
+  remedy?: string;
+  source_lane?: string;
+  source_harness?: string;
+  promoted_by?: string;
+  ttl_days?: number | null;
+  status?: string;
+  retired_reason?: string;
+  created_at?: string;
+}
+
+export interface HookInfo {
+  name: string;
+  command: string;
+  on: string[];
+}
+
+export interface StandupReport {
+  session_name?: string;
+  lanes?: Array<{ lane_id: string; highlights: string[] }>;
+  conversation?: Array<{ at: string; who: string; what: string }>;
+  governance?: Array<{ at: string; what: string }>;
+  negotiations?: number;
+  collisions_avoided?: number;
+  counts?: Record<string, number>;
+}
+
+export interface SessionReport {
+  session_id: string;
+  session_name: string;
+  generated_at: string;
+  metrics: Record<string, number | null>;
+  lanes: Array<Record<string, unknown>>;
+  negotiations: Array<Record<string, unknown>>;
+}
+
+export interface PolicyCheckResult {
+  allowed?: boolean;
+  verdict?: string;
+  reason?: string;
+  rule?: string;
+  enforce?: boolean;
+  [key: string]: unknown;
+}
+
+export interface LogsPayload {
+  exists: boolean;
+  path: string;
+  bytes: number;
+  lines: string[];
+  content: string;
+  lanes: string[];
+}
+
+export interface RegistryEntry {
+  name: string;
+  version?: string;
+  harnesses?: string[];
+  description?: string;
+  docs?: string;
+  trust?: string;
+}
 
 export const lanes = {
   list: (sessionId: string, signal?: AbortSignal) =>
     request<Lane[]>(`/api/sessions/${encodeURIComponent(sessionId)}/lanes`, { signal }),
 
-  start: (sessionId: string, body: { name: string; harness: string; role: string; owner?: string }) =>
+  start: (
+    sessionId: string,
+    body: { name: string; harness: string; role?: string; owner?: string; claims?: string[] },
+  ) =>
     request<Lane>(`/api/sessions/${encodeURIComponent(sessionId)}/lanes`, { method: "POST", body }),
 
   stop: (sessionId: string, laneId: string, reason = "") =>
@@ -246,10 +935,34 @@ export const lanes = {
       { method: "POST", body: { reason } },
     ),
 
-  prompt: (sessionId: string, laneId: string, prompt: string) =>
+  prompt: (
+    sessionId: string,
+    laneId: string,
+    prompt: string,
+    options: { requesterLane?: string; stepId?: string } = {},
+  ) =>
     request<{ delivered: boolean }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/lanes/${encodeURIComponent(laneId)}/prompt`,
-      { method: "POST", body: { prompt } },
+      {
+        method: "POST",
+        body: {
+          prompt,
+          requester_lane: options.requesterLane ?? "",
+          step_id: options.stepId ?? "",
+        },
+      },
+    ),
+
+  lock: (sessionId: string, laneId: string, locked: boolean, reason = "") =>
+    request<Lane>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/lanes/${encodeURIComponent(laneId)}/lock`,
+      { method: "POST", body: { locked, reason } },
+    ),
+
+  rollback: (sessionId: string, laneId: string, path: string) =>
+    request<{ rolled_back: boolean; path: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/lanes/${encodeURIComponent(laneId)}/rollback`,
+      { method: "POST", body: { path } },
     ),
 };
 
@@ -285,6 +998,12 @@ export interface AdapterDescription {
   version?: string | null;
   executable?: string | null;
   supports: string[];
+  description?: string;
+  binary?: string;
+  builtin?: boolean;
+  capabilities?: Record<string, unknown>;
+  extra_skills?: string[];
+  docs?: string | null;
 }
 
 export const adapters = {

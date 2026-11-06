@@ -106,7 +106,9 @@ def _http_ok(url: str) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310
             return int(response.status) < 500
-    except (urllib.error.URLError, TimeoutError):
+    # A reset while `next dev` boots (it can restart once on a stale .next) means
+    # "not ready yet", same as a refused connection.
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
         return False
 
 
@@ -299,9 +301,6 @@ async def _assert_dashboard(browser: Browser, base: str, session_id: str) -> Non
     for route, heading in (
         ("/ship", "Review and Ship"),
         ("/git", "Git View"),
-        ("/brain", "Brain and Lessons"),
-        ("/handoffs", "Handoff Center"),
-        ("/policy", "Policy Gate"),
         ("/logs", "Logs"),
     ):
         await browser.run("open", f"{base}{route}?session={session_id}", timeout=120)

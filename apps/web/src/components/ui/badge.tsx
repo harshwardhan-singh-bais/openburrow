@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
  * type error, which is what stops someone reaching for `text-amber-500`.
  */
 const badgeVariants = cva(
-  "inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs font-medium leading-none",
+  "inline-flex items-center gap-1.5 rounded-full border-[1.5px] px-2.5 py-1 text-xs font-semibold leading-none",
   {
     variants: {
       tone: {

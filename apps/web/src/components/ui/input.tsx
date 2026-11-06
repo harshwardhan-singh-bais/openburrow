@@ -13,7 +13,7 @@ export function Input({ className, type, ...props }: React.ComponentProps<"input
     <input
       type={type}
       className={cn(
-        "flex h-8 w-full rounded-md border bg-transparent px-2.5 py-1 text-sm",
+        "flex h-10 w-full rounded-xl border-2 border-input bg-card px-3.5 py-1 text-[15px]",
         "placeholder:text-muted-foreground",
         "focus-visible:border-ring",
         "disabled:cursor-not-allowed disabled:opacity-50",
@@ -29,7 +29,7 @@ export function Textarea({ className, ...props }: React.ComponentProps<"textarea
   return (
     <textarea
       className={cn(
-        "flex min-h-16 w-full rounded-md border bg-transparent px-2.5 py-1.5 text-sm",
+        "flex min-h-16 w-full rounded-xl border-2 border-input bg-card px-3.5 py-2 text-[15px]",
         "placeholder:text-muted-foreground focus-visible:border-ring",
         "disabled:cursor-not-allowed disabled:opacity-50",
         className,
@@ -43,7 +43,7 @@ export function Label({ className, ...props }: React.ComponentProps<"label">) {
   return (
     <label
       className={cn(
-        "text-xs font-medium leading-none text-muted-foreground",
+        "text-sm font-semibold leading-none text-foreground/80",
         className,
       )}
       {...props}

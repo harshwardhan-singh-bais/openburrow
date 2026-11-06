@@ -15,8 +15,11 @@ import { cn } from "@/lib/utils";
  */
 const buttonVariants = cva(
   [
-    "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md",
-    "text-sm font-medium transition-colors",
+    // Pill buttons with a solid drop that disappears on press, so a click
+    // visibly "sinks" the block.
+    "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full",
+    "text-sm font-semibold transition-[background-color,color,box-shadow,transform] duration-100",
+    "active:translate-y-[2px]",
     // Disabled must not look merely faded — it must not respond. `pointer-events-none`
     // is what stops a disabled button from still firing its parent's handlers.
     "disabled:pointer-events-none disabled:opacity-50",
@@ -25,19 +28,21 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:bg-primary/90",
-        outline: "border bg-background hover:bg-accent hover:text-accent-foreground",
-        secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
-        ghost: "hover:bg-accent hover:text-accent-foreground",
+        default:
+          "bg-primary text-primary-foreground shadow-[0_3px_0_#a8285a] hover:bg-primary/92 active:shadow-none",
+        outline:
+          "border-2 border-block-edge bg-card text-foreground shadow-[0_3px_0_var(--block-drop)] hover:bg-muted active:shadow-none",
+        secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/70",
+        ghost: "text-foreground/80 hover:bg-muted hover:text-foreground active:translate-y-0",
         destructive:
-          "bg-destructive text-destructive-foreground hover:bg-destructive/90",
-        link: "text-primary underline-offset-4 hover:underline",
+          "bg-destructive text-destructive-foreground shadow-[0_3px_0_#8f1d14] hover:bg-destructive/90 active:shadow-none",
+        link: "text-primary underline-offset-4 hover:underline active:scale-100",
       },
       size: {
-        default: "h-8 px-3 py-1.5",
-        sm: "h-7 rounded-sm px-2 text-xs",
-        icon: "size-8",
-        "icon-sm": "size-7 rounded-sm",
+        default: "h-10 px-4",
+        sm: "h-8 px-3.5 text-[13px]",
+        icon: "size-10",
+        "icon-sm": "size-8",
       },
     },
     defaultVariants: { variant: "default", size: "default" },

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Flower2 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
@@ -26,13 +27,16 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed px-6 py-10 text-center",
+        "flex flex-col items-center justify-center gap-3 px-6 py-16 text-center",
         className,
       )}
     >
-      <p className="text-sm font-medium">{title}</p>
+      <span aria-hidden className="pixel-corners mb-1 flex size-16 items-center justify-center bg-secondary">
+        <Flower2 className="size-8 text-primary" />
+      </span>
+      <p className="font-display text-2xl font-bold tracking-tight">{title}</p>
       {description ? (
-        <p className="max-w-md text-xs text-muted-foreground">{description}</p>
+        <p className="max-w-md text-[15px] text-muted-foreground">{description}</p>
       ) : null}
       {action}
     </div>
@@ -84,16 +88,16 @@ export function ErrorState({
     <div
       role="alert"
       className={cn(
-        "rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3",
+        "rounded-2xl border-2 border-destructive/30 bg-destructive/5 px-4 py-3",
         className,
       )}
     >
       <div className="flex items-start gap-2">
-        <span className="mt-0.5 size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />
+        <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />
         <div className="min-w-0 flex-1">
           {title ? <p className="text-sm font-medium">{title}</p> : null}
           {error.code ? (
-            <p className="font-mono text-[11px] text-destructive">{error.code}</p>
+            <p className="font-mono text-xs text-destructive">{error.code}</p>
           ) : null}
           <p className={cn("text-sm", title && "text-muted-foreground")}>{error.message}</p>
           {error.hint ? (
@@ -104,7 +108,7 @@ export function ErrorState({
               <summary className="cursor-pointer text-xs text-muted-foreground">
                 context
               </summary>
-              <pre className="scrollbar-slim transcript mt-1 max-h-48 overflow-auto rounded border bg-muted/40 p-2 text-[11px]">
+              <pre className="scrollbar-slim transcript mt-1 max-h-48 overflow-auto rounded border bg-muted/40 p-2 text-xs">
                 {JSON.stringify(error.context, null, 2)}
               </pre>
             </details>
@@ -114,7 +118,7 @@ export function ErrorState({
           <button
             type="button"
             onClick={onRetry}
-            className="shrink-0 rounded-sm border px-2 py-0.5 text-xs hover:bg-accent"
+            className="shrink-0 rounded-lg border px-2 py-0.5 text-xs hover:bg-accent"
           >
             Retry
           </button>

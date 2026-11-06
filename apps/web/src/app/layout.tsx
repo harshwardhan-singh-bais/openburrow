@@ -1,7 +1,14 @@
+import { Suspense } from "react";
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 
 import { AppShell } from "@/components/app-shell";
+import { SessionProvider } from "@/components/session-provider";
 
+// Fonts ship from npm and are bundled at build time, so the offline promise
+// below still holds: Bricolage Grotesque for headings, Figtree for text.
+import "@fontsource-variable/bricolage-grotesque";
+import "@fontsource-variable/figtree";
 import "./globals.css";
 
 /**
@@ -11,10 +18,8 @@ import "./globals.css";
  *
  * **No `next/font/google`.** The app has to build and run offline — the whole
  * premise is a tool you point at your own repo on your own machine, often with
- * no outbound network. A webfont that fails to fetch turns a build into a
- * mystery or a page into a flash of invisible text. The stack is a system
- * monospace for transcripts (where it genuinely matters) and a system sans for
- * chrome, declared in `globals.css`.
+ * no outbound network. The two faces are npm packages whose files are bundled
+ * at build time; transcripts stay on the system mono.
  *
  * **The theme is applied by an inline script, not by a hook.** A React effect
  * runs after paint, so a stored dark preference produces a white flash on every
@@ -53,7 +58,7 @@ const THEME_SCRIPT = `
 (function () {
   try {
     var stored = localStorage.getItem("openburrow.theme");
-    var explicit = ${JSON.stringify(process.env.NEXT_PUBLIC_OPENBURROW_THEME || "")};
+    var explicit = ${JSON.stringify(process.env.NEXT_PUBLIC_OPENBURROW_THEME || "").replace(/</g, "\\u003c")};
     var resolved = stored || explicit;
     if (!resolved || resolved === "system") {
       resolved = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -67,14 +72,23 @@ const THEME_SCRIPT = `
 })();
 `;
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // `proxy.ts` puts a per-request nonce in the CSP; this inline script needs it
+  // to run. A static export has no proxy and no CSP, and `headers()` would fail
+  // its build, so it is skipped there.
+  const nonce =
+    process.env.OPENBURROW_WEB_STATIC === "1" ? undefined : ((await headers()).get("x-nonce") ?? undefined);
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
-      <body className="min-h-screen bg-background text-foreground">
-        <AppShell>{children}</AppShell>
+      <body className="min-h-screen text-foreground">
+        <Suspense fallback={<div className="min-h-screen" />}>
+          <SessionProvider>
+            <AppShell>{children}</AppShell>
+          </SessionProvider>
+        </Suspense>
       </body>
     </html>
   );

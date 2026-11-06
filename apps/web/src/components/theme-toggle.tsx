@@ -1,5 +1,7 @@
 "use client";
 
+import { Monitor, Moon, Sun } from "lucide-react";
+
 import { useEffect } from "react";
 
 import { useLocalStorage } from "@/lib/local-storage";
@@ -44,10 +46,10 @@ const STORAGE_KEY = "openburrow.theme";
  */
 const ENV_THEME = process.env.NEXT_PUBLIC_OPENBURROW_THEME ?? "";
 
-const OPTIONS: Array<{ value: Theme; label: string }> = [
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
-  { value: "system", label: "System" },
+const OPTIONS: Array<{ value: Theme; label: string; icon: typeof Sun }> = [
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: Monitor },
 ];
 
 function isTheme(value: string | null): value is Theme {
@@ -90,7 +92,7 @@ export function ThemeToggle() {
     <div
       role="radiogroup"
       aria-label="Colour scheme"
-      className="flex items-center rounded-md border border-border p-0.5"
+      className="flex items-center gap-0.5 rounded-full bg-muted p-0.5"
     >
       {OPTIONS.map((option) => (
         <button
@@ -100,13 +102,15 @@ export function ThemeToggle() {
           aria-checked={theme === option.value}
           // Writing the store is the whole action; the effect above applies it.
           onClick={() => setStored(option.value)}
+          aria-label={option.label}
+          title={option.label}
           className={
             theme === option.value
-              ? "rounded bg-secondary px-2 py-1 text-xs font-medium text-secondary-foreground"
-              : "rounded px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+              ? "flex size-7 items-center justify-center rounded-full bg-card text-foreground shadow-sm"
+              : "flex size-7 items-center justify-center rounded-full text-muted-foreground hover:text-foreground"
           }
         >
-          {option.label}
+          <option.icon className="size-3.5" />
         </button>
       ))}
     </div>

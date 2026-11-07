@@ -84,6 +84,8 @@ function sessionIdFromPath(pathname: string): string {
   const match = /^\/sessions\/([^/]+)/.exec(pathname);
   if (!match) return "";
   const raw = match[1] ?? "";
+  // `/sessions/new` is the "new task" page, not a session called "new".
+  if (raw === "new") return "";
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -120,9 +122,18 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const querySession = searchParams.get("session") ?? "";
   const routeSession = sessionIdFromPath(pathname);
+  // A remembered session is only a default: it may belong to another repo (the
+  // repo picker switched) or have been deleted. Once the list has loaded, a
+  // stale one falls through to the newest session instead of a "not found" page.
+  const storedIsLive =
+    !sessionListState.data || sessionList.some((session) => session.id === storedSession);
   const requestedSession = demo
     ? DEMO_SESSION_ID
-    : routeSession || querySession || storedSession || sessionList[0]?.id || "";
+    : routeSession ||
+      querySession ||
+      (storedIsLive ? storedSession : "") ||
+      sessionList[0]?.id ||
+      "";
 
   // Keep the stored choice in step with an explicit URL. Writing through the
   // external store (not setState) avoids a second render and lets other tabs

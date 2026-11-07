@@ -36,7 +36,7 @@ export function StatusBadge({ tone, label, pulse = false, className }: StatusBad
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border border-border px-2 py-0.5 text-xs font-medium whitespace-nowrap",
+        "inline-flex items-center gap-1.5 rounded-full border-[1.5px] border-current/25 bg-card px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
         TONE_TEXT[tone],
         className,
       )}

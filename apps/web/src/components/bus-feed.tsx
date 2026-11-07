@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { RelativeTime } from "@/components/relative-time";
 
 import { StatusDot } from "@/components/status-badge";
-import { eventTone, formatAbsolute, formatRelative, isGovernanceEvent, shortId } from "@/lib/format";
+import { eventTone, formatAbsolute, isGovernanceEvent, shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { BusEvent } from "@/types/openburrow";
 
@@ -119,9 +120,9 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
       <div
         ref={scrollerRef}
         onScroll={onScroll}
-        className="scrollbar-slim h-64 overflow-y-auto rounded-lg border border-border bg-card lg:h-[28rem]"
+        className="scrollbar-slim h-64 overflow-y-auto block-tile lg:h-[28rem]"
       >
-        <ul className="divide-y divide-border">
+        <ul>
           {events.map((event) => {
             const tone = eventTone(event.event_type);
             const open = expanded.has(event.seq);
@@ -142,7 +143,7 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
                     <StatusDot tone={tone} title={event.event_type} />
                   </span>
 
-                  <span className="w-14 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                  <span className="w-14 shrink-0 pt-0.5 font-mono text-xs tabular-nums text-muted-foreground">
                     {event.seq}
                   </span>
 
@@ -150,14 +151,14 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
                     <span className="flex flex-wrap items-baseline gap-x-2">
                       <span
                         className={cn(
-                          "font-mono text-[11px]",
+                          "font-mono text-xs",
                           governance ? "text-governance" : "text-muted-foreground",
                         )}
                       >
                         {event.event_type}
                       </span>
                       {event.lane_id ? (
-                        <span className="font-mono text-[11px] text-muted-foreground" title={event.lane_id}>
+                        <span className="font-mono text-xs text-muted-foreground" title={event.lane_id}>
                           {shortId(event.lane_id, 5)}
                         </span>
                       ) : null}
@@ -165,7 +166,7 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
                         // Which daemon this came from. Absent for local events,
                         // where there is only one origin — so its presence is
                         // itself information.
-                        <span className="rounded border border-border px-1 font-mono text-[10px] text-muted-foreground">
+                        <span className="rounded border border-border px-1 font-mono text-[11.5px] text-muted-foreground">
                           {event.origin_repo}
                         </span>
                       ) : null}
@@ -175,16 +176,16 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
                   </span>
 
                   <span
-                    className="shrink-0 pt-0.5 text-[11px] whitespace-nowrap text-muted-foreground"
+                    className="shrink-0 pt-0.5 text-xs whitespace-nowrap text-muted-foreground"
                     title={formatAbsolute(event.created_at)}
                   >
-                    {formatRelative(event.created_at)}
+                    <RelativeTime iso={event.created_at} />
                   </span>
                 </button>
 
                 {open ? (
                   <div className="border-t border-border bg-muted/40 px-3 py-2">
-                    <dl className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                    <dl className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       <div className="flex gap-1">
                         <dt>id</dt>
                         <dd className="font-mono">{event.id}</dd>
@@ -206,7 +207,7 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
                         </div>
                       ) : null}
                     </dl>
-                    <pre className="scrollbar-slim transcript max-h-72 overflow-auto rounded border border-border bg-background p-2 text-[11px] leading-relaxed">
+                    <pre className="scrollbar-slim transcript max-h-72 overflow-auto rounded border border-border bg-background p-2 text-xs leading-relaxed">
                       {prettyPayloads.get(event.seq) ?? "{}"}
                     </pre>
                   </div>
@@ -221,13 +222,13 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
         <button
           type="button"
           onClick={jumpToLatest}
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-border bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-lg"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-lg border border-border bg-primary px-3 py-1 text-xs font-medium text-primary-foreground shadow-lg"
         >
           {pending} new {pending === 1 ? "event" : "events"} ↓
         </button>
       ) : null}
 
-      <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+      <div className="mt-1.5 flex items-center justify-between text-xs text-muted-foreground">
         <span>
           {events.length} {events.length === 1 ? "event" : "events"} in view
         </span>
@@ -235,7 +236,7 @@ export function BusFeed({ events, refreshing = false, emptyHint, className }: Bu
           <span
             aria-hidden="true"
             className={cn(
-              "size-1.5 rounded-full",
+              "size-1.5 rounded-lg",
               refreshing ? "animate-lane-pulse bg-state-working" : "bg-state-done",
             )}
           />

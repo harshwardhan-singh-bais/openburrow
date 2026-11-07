@@ -41,7 +41,7 @@ export function DaemonOfflinePanel({ error, onRetry, retrying = false }: DaemonO
     <Card className="border-state-failed/40">
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <span aria-hidden="true" className="size-2 rounded-full bg-state-failed" />
+          <span aria-hidden="true" className="size-2 rounded-lg bg-state-failed" />
           The burrow daemon is not answering
         </CardTitle>
       </CardHeader>
@@ -76,7 +76,7 @@ export function DaemonOfflinePanel({ error, onRetry, retrying = false }: DaemonO
           ) : null}
         </dl>
 
-        <div className="rounded-lg border border-border bg-muted/40 p-3">
+        <div className="rounded-xl bg-muted/45 p-3">
           <p className="text-xs font-medium">Usually one of these</p>
           <ul className="mt-2 space-y-2 text-xs text-muted-foreground">
             <li className="flex flex-col gap-0.5">

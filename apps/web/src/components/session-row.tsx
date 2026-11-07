@@ -1,7 +1,8 @@
 import Link from "next/link";
+import { RelativeTime } from "@/components/relative-time";
 
 import { StatusBadge } from "@/components/status-badge";
-import { SESSION_TONES, formatRelative, shortId } from "@/lib/format";
+import { SESSION_TONES, shortId } from "@/lib/format";
 import type { Session } from "@/types/openburrow";
 
 /**
@@ -48,7 +49,7 @@ export function SessionRow({ session, laneCount }: SessionRowProps) {
           </span>
         ) : null}
         <span className="w-16 text-right tabular-nums" title={session.created_at}>
-          {formatRelative(session.closed_at ?? session.created_at)}
+          <RelativeTime iso={session.closed_at ?? session.created_at} />
         </span>
         <span className="w-24 truncate text-right font-mono" title={session.id}>
           {shortId(session.id)}

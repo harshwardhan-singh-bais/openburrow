@@ -1,7 +1,8 @@
 import Link from "next/link";
+import { RelativeTime } from "@/components/relative-time";
 
 import { StatusBadge } from "@/components/status-badge";
-import { LANE_LABELS, LANE_TONES, formatRelative, needsAttention, shortId } from "@/lib/format";
+import { LANE_LABELS, LANE_TONES, needsAttention, shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Lane } from "@/types/openburrow";
 
@@ -15,7 +16,7 @@ import type { Lane } from "@/types/openburrow";
  *    so at the top, in the blocked colour, in words. Everything else is
  *    secondary — which is why the attention strip is the one element that is
  *    allowed to be visually loud.
- * 2. **What is it?** Name, role, harness.
+ * 2. **What is it?** Name, harness.
  * 3. **What is it doing?** Status, and the error when it crashed.
  * 4. **What does it hold?** Claims, as chips. Advisory, not locks — the ADR says
  *    so, and the UI must not imply otherwise, which is why they are labelled
@@ -37,12 +38,15 @@ export function LaneCard({ lane, sessionId, latestSummary }: LaneCardProps) {
   const tone = LANE_TONES[lane.status];
   const attention = needsAttention(lane.status);
   const active = lane.status === "working" || lane.status === "negotiating";
+  // Older daemons projected the raw Lane model, which keeps claims inside
+  // metadata; fall back to an empty list instead of crashing the board.
+  const claims = lane.claims ?? [];
 
   return (
     <Link
       href={`/sessions/${encodeURIComponent(sessionId)}/lanes/${encodeURIComponent(lane.id)}`}
       className={cn(
-        "group block rounded-lg border bg-card p-4 transition-colors",
+        "group block block-tile p-4 transition-colors",
         attention ? "border-state-blocked/40 hover:border-state-blocked/70" : "border-border hover:border-ring/60",
       )}
     >
@@ -50,8 +54,6 @@ export function LaneCard({ lane, sessionId, latestSummary }: LaneCardProps) {
         <div className="min-w-0">
           <h3 className="truncate text-sm font-medium">{lane.name}</h3>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-            <span>{lane.role}</span>
-            <span aria-hidden="true">·</span>
             <span className="font-mono">{lane.harness}</span>
             {lane.branch ? (
               <>
@@ -80,9 +82,9 @@ export function LaneCard({ lane, sessionId, latestSummary }: LaneCardProps) {
         <p className="mt-3 line-clamp-2 text-xs text-muted-foreground">{latestSummary}</p>
       ) : null}
 
-      {lane.claims.length > 0 ? (
+      {claims.length > 0 ? (
         <div className="mt-3 flex flex-wrap gap-1">
-          {lane.claims.slice(0, 4).map((claim) => (
+          {claims.slice(0, 4).map((claim) => (
             <span
               key={claim}
               // "claim", never "lock". Claims are advisory — two lanes may hold
@@ -90,20 +92,20 @@ export function LaneCard({ lane, sessionId, latestSummary }: LaneCardProps) {
               // as locks would teach people to trust a guarantee that does not
               // exist.
               title={`Claimed by ${lane.owner || "unknown"} — advisory, not a lock`}
-              className="rounded border border-border bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+              className="rounded border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
             >
               {claim}
             </span>
           ))}
-          {lane.claims.length > 4 ? (
-            <span className="px-1 py-0.5 text-[11px] text-muted-foreground">
-              +{lane.claims.length - 4} more
+          {claims.length > 4 ? (
+            <span className="px-1 py-0.5 text-xs text-muted-foreground">
+              +{claims.length - 4} more
             </span>
           ) : null}
         </div>
       ) : null}
 
-      <div className="mt-3 flex items-center justify-between border-t border-border pt-2 text-[11px] text-muted-foreground">
+      <div className="mt-3 flex items-center justify-between border-t border-border pt-2 text-xs text-muted-foreground">
         <span className="truncate" title={lane.owner}>
           {lane.owner || "unowned"}
         </span>
@@ -111,7 +113,7 @@ export function LaneCard({ lane, sessionId, latestSummary }: LaneCardProps) {
           <span title={lane.id}>{shortId(lane.id)}</span>
           <span aria-hidden="true">·</span>
           <span title={`created ${lane.created_at}`}>
-            {lane.started_at ? formatRelative(lane.started_at) : "not started"}
+            {lane.started_at ? <RelativeTime iso={lane.started_at} /> : "not started"}
           </span>
         </span>
       </div>

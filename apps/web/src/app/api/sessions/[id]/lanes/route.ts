@@ -61,7 +61,7 @@ export async function POST(
       session: id,
       name,
       harness,
-      role: typeof body.value.role === "string" ? body.value.role : "implementer",
+      role: typeof body.value.role === "string" ? body.value.role : "peer",
       owner: typeof body.value.owner === "string" ? body.value.owner : "",
       claims: Array.isArray(body.value.claims) ? body.value.claims : [],
     }),

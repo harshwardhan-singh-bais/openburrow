@@ -37,6 +37,9 @@ export async function POST(
       lane: laneId,
       prompt,
       by: typeof body.value.by === "string" ? body.value.by : "",
+      requester_lane:
+        typeof body.value.requester_lane === "string" ? body.value.requester_lane : "",
+      step_id: typeof body.value.step_id === "string" ? body.value.step_id : "",
     }),
   );
 }

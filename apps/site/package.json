@@ -1,0 +1,27 @@
+{
+  "name": "openburrow-site",
+  "version": "0.1.0",
+  "private": true,
+  "description": "openburrow.dev: the landing page, sign-in (Clerk), teams and invites. The local dashboard is apps/web.",
+  "scripts": {
+    "dev": "next dev --port 3100",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "dependencies": {
+    "@clerk/nextjs": "^7.15.3",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^5.9.3"
+  }
+}

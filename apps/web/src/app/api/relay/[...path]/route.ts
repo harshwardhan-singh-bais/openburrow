@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { fail } from "@/lib/http";
+import { bodyTooLarge, fail, readBodyText } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
 
@@ -121,7 +121,9 @@ async function forward(
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   let body: string | undefined;
   if (hasBody) {
-    body = await request.text();
+    const text = await readBodyText(request);
+    if (text === null) return bodyTooLarge();
+    body = text;
     if (body) headers.set("Content-Type", "application/json");
   }
 
@@ -137,12 +139,15 @@ async function forward(
     });
   } catch (cause) {
     const timedOut = cause instanceof Error && cause.name === "TimeoutError";
+    console.error("openburrow.web.relay_unreachable", target, cause);
     return fail(
       {
         code: "openburrow.web.relay_unreachable",
         message: timedOut ? "the relay did not answer within 30s" : "could not reach the relay",
         hint: "Check that the relay is running and that OPENBURROW_WEB_RELAY_URL points at its origin.",
-        context: { target, detail: cause instanceof Error ? cause.message : String(cause) },
+        // The relay's address stays server-side (see above), and a connect error's
+        // text names the host, so both go to the server log, not the browser.
+        context: {},
       },
       503,
     );

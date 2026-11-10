@@ -125,8 +125,8 @@ export default function RelayPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">Relay</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <h1 className="page-title">Relay</h1>
+          <p className="mt-3 max-w-3xl text-base leading-relaxed text-muted-foreground">
             The cross-machine bus. Rooms are scoped to a repo, not to a person.
           </p>
         </div>
@@ -145,7 +145,7 @@ export default function RelayPage() {
       {relayMissing ? (
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm">No relay configured</CardTitle>
+            <CardTitle>No relay configured</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 pt-0">
             <p className="text-xs text-muted-foreground">
@@ -168,7 +168,7 @@ export default function RelayPage() {
       ) : readyz.data ? (
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="flex items-center gap-2 text-sm">
+            <CardTitle className="flex items-center gap-2">
               Relay health
               <StatusBadge
                 tone={readyz.data.ok ? "done" : "failed"}
@@ -222,7 +222,7 @@ export default function RelayPage() {
         token ? (
           <section className="space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Rooms</h2>
+              <h2 className="font-display text-xl font-bold tracking-tight">Rooms</h2>
               <span className="text-xs text-muted-foreground">
                 acting as <span className="font-mono">{subject}</span>
               </span>
@@ -238,11 +238,11 @@ export default function RelayPage() {
                 description="You are a member of no rooms yet. A room is created when a repo is first relayed — ask someone already in it for an invite."
               />
             ) : (
-              <div className="overflow-hidden rounded-lg border border-border bg-card">
+              <div className="overflow-hidden block-tile">
                 {visibleRooms.map((room) => (
                   <div
                     key={room.id}
-                    className="flex items-center gap-3 border-b border-border px-3 py-2.5 last:border-b-0"
+                    className="flex items-center gap-3 rounded-xl px-3 py-2.5"
                   >
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium">{room.name || room.repo_slug}</p>
@@ -260,7 +260,7 @@ export default function RelayPage() {
         ) : (
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">Join a room</CardTitle>
+              <CardTitle>Join a room</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4 pt-0">
               <p className="text-xs text-muted-foreground">
@@ -269,7 +269,7 @@ export default function RelayPage() {
                 usable invite.
               </p>
 
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-5 sm:grid-cols-2">
                 <div className="space-y-1.5 sm:col-span-2">
                   <Label htmlFor="invite">Invite token</Label>
                   <Input
@@ -281,7 +281,7 @@ export default function RelayPage() {
                     spellCheck={false}
                     className="font-mono"
                   />
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Get one from someone already in the room:{" "}
                     <code className="font-mono">burrow relay invite</code>
                   </p>
@@ -296,7 +296,7 @@ export default function RelayPage() {
                     placeholder="you@example.com"
                     autoComplete="username"
                   />
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     This is what governance records as the human behind a delegation.
                   </p>
                 </div>
@@ -337,7 +337,7 @@ export default function RelayPage() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm">What the relay does not do</CardTitle>
+          <CardTitle>What the relay does not do</CardTitle>
         </CardHeader>
         <CardContent className="pt-0">
           <ul className="space-y-1.5 text-xs text-muted-foreground">

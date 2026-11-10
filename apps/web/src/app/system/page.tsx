@@ -40,8 +40,8 @@ export default function SystemPage() {
 
   if (status.error && !status.data) {
     return (
-      <div className="space-y-4">
-        <h1 className="text-lg font-semibold tracking-tight">System</h1>
+      <div className="space-y-8">
+        <h1 className="page-title">System</h1>
         <DaemonOfflinePanel
           error={status.error}
           onRetry={status.refresh}
@@ -53,8 +53,8 @@ export default function SystemPage() {
 
   if (status.loading && !status.data) {
     return (
-      <div className="space-y-4">
-        <h1 className="text-lg font-semibold tracking-tight">System</h1>
+      <div className="space-y-8">
+        <h1 className="page-title">System</h1>
         <LoadingState label="Asking the daemon to report on itself…" />
       </div>
     );
@@ -69,8 +69,8 @@ export default function SystemPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">System</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <h1 className="page-title">System</h1>
+          <p className="mt-3 max-w-3xl text-base leading-relaxed text-muted-foreground">
             The daemon&apos;s own account of itself. If this disagrees with anything else on screen,
             this is the one to trust.
           </p>
@@ -83,7 +83,7 @@ export default function SystemPage() {
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm">Daemon</CardTitle>
+            <CardTitle>Daemon</CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
             <dl>
@@ -99,7 +99,7 @@ export default function SystemPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="flex items-center gap-2 text-sm">
+            <CardTitle className="flex items-center gap-2">
               Database
               {database ? (
                 <StatusBadge
@@ -133,7 +133,7 @@ export default function SystemPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm">Bus</CardTitle>
+            <CardTitle>Bus</CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
             <dl>
@@ -155,7 +155,7 @@ export default function SystemPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="flex items-center gap-2 text-sm">
+            <CardTitle className="flex items-center gap-2">
               Governance
               {governance ? (
                 <StatusBadge
@@ -195,7 +195,7 @@ export default function SystemPage() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm">Harness adapters</CardTitle>
+          <CardTitle>Harness adapters</CardTitle>
         </CardHeader>
         <CardContent className="pt-0">
           {!report ? (
@@ -207,7 +207,7 @@ export default function SystemPage() {
               {Object.entries(report.adapters).map(([name, ok]) => (
                 <div
                   key={name}
-                  className="flex items-center justify-between gap-3 border-b border-border py-2 last:border-b-0"
+                  className="flex items-center justify-between gap-3 py-2"
                 >
                   <dt className="font-mono text-xs">{name}</dt>
                   <dd>

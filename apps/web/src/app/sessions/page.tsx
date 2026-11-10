@@ -29,13 +29,13 @@ export default function SessionsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">Sessions</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <h1 className="page-title">Sessions</h1>
+          <p className="mt-3 max-w-3xl text-base leading-relaxed text-muted-foreground">
             One session is one goal: a set of lanes, one bus log, one reel.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div role="radiogroup" aria-label="Filter" className="flex rounded-md border border-border p-0.5">
+          <div role="radiogroup" aria-label="Filter" className="flex rounded-lg border border-border p-0.5">
             <button
               type="button"
               role="radio"
@@ -83,7 +83,7 @@ export default function SessionsPage() {
           }
         />
       ) : (
-        <div className="overflow-hidden rounded-lg border border-border bg-card">
+        <div className="overflow-hidden block-tile">
           {rows.map((session) => (
             <SessionRow key={session.id} session={session} />
           ))}

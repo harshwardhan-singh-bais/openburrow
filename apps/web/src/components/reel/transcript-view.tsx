@@ -44,7 +44,7 @@ export function TranscriptView({
   return (
     <pre
       className={cn(
-        "scrollbar-slim transcript h-full overflow-auto rounded border border-border bg-background p-3 text-[11px] leading-relaxed",
+        "scrollbar-slim transcript h-full overflow-auto rounded border border-border bg-background p-3 text-xs leading-relaxed",
         className,
       )}
       // The transcript is the record, not an interface. Selecting it is how

@@ -221,7 +221,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-8">
       <Card>
         <CardContent className="space-y-3 pt-5">
           <div className="flex flex-wrap items-center gap-3">
@@ -242,7 +242,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
                   aria-checked={speed === value}
                   onClick={() => setSpeed(value)}
                   className={cn(
-                    "rounded px-1.5 py-0.5 font-mono text-[11px]",
+                    "rounded px-1.5 py-0.5 font-mono text-xs",
                     speed === value
                       ? "bg-secondary font-medium text-secondary-foreground"
                       : "text-muted-foreground hover:text-foreground",
@@ -274,14 +274,17 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
             type="range"
             min={0}
             max={Math.max(duration, 0.1)}
-            step={0.1}
+            // "any", not 0.1: a 3.568s reel with step 0.1 snaps the handle to
+            // 3.5, so the final event could never be reached and the counter
+            // stopped at 42/43 (found by item 156's browser E2E).
+            step="any"
             value={t}
             onChange={(event) => {
               setPlaying(false);
               seek(Number(event.target.value));
             }}
             aria-label="Playhead"
-            className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-border accent-state-working"
+            className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-border accent-state-working"
           />
 
           {/* Lane activity strip. Each lane is a column whose fill shows how far
@@ -303,12 +306,12 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
                       active ? "border-ring" : "border-border hover:border-ring/60",
                     )}
                   >
-                    <span className="block truncate text-[10px] text-muted-foreground">
+                    <span className="block truncate text-[11.5px] text-muted-foreground">
                       {track.lane.title}
                     </span>
-                    <span className="mt-0.5 block h-1 w-full rounded-full bg-border">
+                    <span className="mt-0.5 block h-1 w-full rounded-lg bg-border">
                       <span
-                        className="block h-1 rounded-full bg-state-working"
+                        className="block h-1 rounded-lg bg-state-working"
                         style={{ width: `${Math.round(progress * 100)}%` }}
                       />
                     </span>
@@ -320,7 +323,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
+      <div className="grid gap-6 lg:grid-cols-[1fr_22rem]">
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">
@@ -374,7 +377,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
                   onClick={() => toggleType(type)}
                   aria-pressed={activeTypes.has(type)}
                   className={cn(
-                    "rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                    "rounded border px-1.5 py-0.5 font-mono text-[11.5px]",
                     activeTypes.has(type)
                       ? "border-ring bg-secondary text-foreground"
                       : "border-border text-muted-foreground hover:text-foreground",
@@ -387,7 +390,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
                 <button
                   type="button"
                   onClick={() => setActiveTypes(new Set())}
-                  className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                  className="rounded px-1.5 py-0.5 text-[11.5px] text-muted-foreground hover:text-foreground"
                 >
                   clear
                 </button>
@@ -395,7 +398,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
             </div>
           ) : null}
 
-          <div className="scrollbar-slim h-[18rem] overflow-y-auto rounded-lg border border-border bg-card">
+          <div className="scrollbar-slim h-[18rem] overflow-y-auto block-tile">
             {recent.length === 0 ? (
               <p className="p-3 text-xs text-muted-foreground">
                 Nothing has happened yet at {formatTimecode(t)}.
@@ -420,13 +423,13 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
           {selectedEntry && chain ? (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-xs font-medium text-muted-foreground">
+                <CardTitle>
                   Why this happened
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 pt-0">
                 {chain.dangling.length > 0 ? (
-                  <p className="rounded border border-state-blocked/30 bg-state-blocked/10 px-2 py-1 text-[11px] text-state-blocked">
+                  <p className="rounded border border-state-blocked/30 bg-state-blocked/10 px-2 py-1 text-xs text-state-blocked">
                     The chain is broken — {chain.dangling.length}{" "}
                     {chain.dangling.length === 1 ? "entry" : "entries"} referenced but not present.
                     The export was likely truncated.
@@ -435,7 +438,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
 
                 <ol className="space-y-1.5">
                   {chain.entries.map((entry, index) => (
-                    <li key={entry.id} className="flex gap-2 text-[11px]">
+                    <li key={entry.id} className="flex gap-2 text-xs">
                       <span className="w-4 shrink-0 text-right text-muted-foreground tabular-nums">
                         {index + 1}
                       </span>
@@ -454,7 +457,7 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
                 </ol>
 
                 {chain.truncated ? (
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Stopped at the depth cap of 64. The chain continues further back, or contains a
                     cycle.
                   </p>
@@ -462,12 +465,12 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
 
                 {downstream.length > 0 ? (
                   <div className="border-t border-border pt-2">
-                    <p className="text-[11px] font-medium text-muted-foreground">
+                    <p className="text-xs font-medium text-muted-foreground">
                       Led to {downstream.length} {downstream.length === 1 ? "effect" : "effects"}
                     </p>
                     <ul className="mt-1 space-y-1">
                       {downstream.slice(0, 5).map((entry) => (
-                        <li key={entry.id} className="flex gap-2 text-[11px]">
+                        <li key={entry.id} className="flex gap-2 text-xs">
                           <span className="font-mono text-muted-foreground tabular-nums">
                             {formatTimecode(entry.t, false)}
                           </span>
@@ -484,13 +487,13 @@ export function ReelPlayer({ bundle, staticViewerUrl }: ReelPlayerProps) {
           {gaps.length > 0 ? (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-xs font-medium text-muted-foreground">
+                <CardTitle>
                   Recording gaps
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-1.5 pt-0">
                 {gaps.map((gap) => (
-                  <div key={gap.laneId} className="text-[11px]">
+                  <div key={gap.laneId} className="text-xs">
                     <span className="font-mono">{gap.laneId}</span>
                     <p className="text-muted-foreground">{gap.reason}</p>
                   </div>
@@ -557,11 +560,11 @@ function TimelineRow({
         <span className="mt-1">
           <StatusDot tone={eventTone(entry.type)} title={entry.type} />
         </span>
-        <span className="w-12 shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+        <span className="w-12 shrink-0 font-mono text-[11.5px] text-muted-foreground tabular-nums">
           {formatTimecode(entry.t, false)}
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block font-mono text-[10px] text-muted-foreground">{entry.type}</span>
+          <span className="block font-mono text-[11.5px] text-muted-foreground">{entry.type}</span>
           <span className="mt-0.5 block text-xs break-words">{entry.summary}</span>
         </span>
       </button>

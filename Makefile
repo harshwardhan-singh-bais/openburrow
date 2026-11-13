@@ -195,6 +195,14 @@ build: ## Build all workspace packages
 build-web: ## Production build of the frontend
 	cd apps/web && npm run build
 
+.PHONY: dist
+dist: ## Build cross-platform distribution artifacts (item 254)
+	uv run python scripts/build_dist.py
+
+.PHONY: demo
+demo: ## Run the final scripted demo (item 258)
+	uv run python scripts/demo_final.py
+
 .PHONY: docs
 docs: ## Build the documentation site
 	uv run --group docs mkdocs build --strict

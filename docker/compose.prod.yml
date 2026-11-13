@@ -109,6 +109,13 @@ services:
       OPENBURROW_REPO_ROOT: /repo
       OPENBURROW_DAEMON_SOCKET: /repo/.openburrow/burrow.sock
       NODE_ENV: production
+      # The dashboard can start agents, so off loopback it refuses its API
+      # without this token (src/proxy.ts). Share https://<origin>/?token=<value>
+      # once; it becomes an HttpOnly cookie.
+      OPENBURROW_WEB_TOKEN: ${OPENBURROW_WEB_TOKEN:?set OPENBURROW_WEB_TOKEN to a long random secret}
+      # Host names the dashboard answers to; anything else is refused, which is
+      # what stops DNS-rebinding pages from driving it.
+      OPENBURROW_WEB_ALLOWED_HOSTS: ${OPENBURROW_WEB_ORIGIN:?set OPENBURROW_WEB_ORIGIN}
     volumes:
       # Read-only. The web app reads reels and dials a socket; it never writes to
       # the repo, and a read-only mount is what makes that a fact rather than a

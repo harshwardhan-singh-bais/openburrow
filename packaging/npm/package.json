@@ -1,0 +1,32 @@
+{
+  "name": "openburrow",
+  "version": "0.1.0",
+  "description": "OpenBurrow CLI launcher for npm users (the Python package is openburrow-cli).",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openburrow/openburrow.git"
+  },
+  "homepage": "https://github.com/openburrow/openburrow",
+  "bugs": {
+    "url": "https://github.com/openburrow/openburrow/issues"
+  },
+  "bin": {
+    "burrow": "bin/burrow.js"
+  },
+  "files": [
+    "bin/burrow.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "agents",
+    "a2a",
+    "mcp",
+    "acp",
+    "cli",
+    "orchestration"
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "openburrow"
+version = "0.1.0"
+edition = "2021"
+description = "Native cross-platform launcher for the Python OpenBurrow CLI."
+license = "Apache-2.0"
+repository = "https://github.com/openburrow/openburrow"
+homepage = "https://github.com/openburrow/openburrow"
+readme = "README.md"
+keywords = ["agents", "a2a", "mcp", "acp", "cli"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "burrow"
+path = "src/main.rs"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

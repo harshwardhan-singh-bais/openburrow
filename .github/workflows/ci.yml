@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only token for every job: CI checks code, it never writes to the repo.
+# Without this the token gets the repository default, which may include write.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,6 +23,25 @@ env:
   OPENBURROW_LOG_LEVEL: WARNING
 
 jobs:
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm audit (shipped dependencies)
+        # Dev-only tooling never reaches the server image, so it does not gate.
+        run: npm audit --omit=dev --audit-level=high
+        working-directory: apps/web
+      - name: pip-audit
+        # --no-deps: the export is already the fully resolved lockfile.
+        run: |
+          uv export --frozen --no-hashes --no-emit-workspace > requirements.audit.txt
+          uvx pip-audit -r requirements.audit.txt --disable-pip --no-deps
+
   lint:
     name: lint and types
     runs-on: ubuntu-latest

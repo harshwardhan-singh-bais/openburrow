@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OPENBURROW_LOG_LEVEL: WARNING
+
+jobs:
+  python:
+    name: python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: build wheels and sdists
+        run: uv build --all --out-dir dist/python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-${{ matrix.os }}
+          path: dist/python/*
+          if-no-files-found: error
+
+  cargo:
+    name: cargo (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build launcher
+        run: cargo build --release --manifest-path packaging/cargo/Cargo.toml
+      - name: stage binary
+        shell: bash
+        run: |
+          mkdir -p "dist/cargo/${{ runner.os }}-${{ runner.arch }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp packaging/cargo/target/release/burrow.exe "dist/cargo/${{ runner.os }}-${{ runner.arch }}/burrow.exe"
+          else
+            cp packaging/cargo/target/release/burrow "dist/cargo/${{ runner.os }}-${{ runner.arch }}/burrow"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-${{ matrix.os }}
+          path: dist/cargo/**
+          if-no-files-found: error
+
+  npm:
+    name: npm package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: pack launcher
+        run: |
+          mkdir -p dist/npm
+          npm pack packaging/npm --pack-destination dist/npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+
+  release:
+    name: assemble release
+    needs: [python, cargo, npm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: hash artifacts and write manifest
+        run: uv run python scripts/build_dist.py --assemble-only --out dist
+      - name: publish GitHub Release artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/manifest.json
+            dist/SHA256SUMS
+            dist/python/*
+            dist/npm/*
+            dist/cargo/*
+            dist/homebrew/*

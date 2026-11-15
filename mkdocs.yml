@@ -70,6 +70,11 @@ nav:
           - "0008 — Claims, not locks": architecture/adr/0008-claims-not-locks.md
           - "0009 — Detection vs enforcement": architecture/adr/0009-detection-vs-enforcement.md
           - "0010 — The adapter protocol": architecture/adr/0010-adapter-protocol.md
+          - "0011 — Chat over MCP": architecture/adr/0011-chat-over-mcp.md
+          - "0012 — Remote chat delivery": architecture/adr/0012-remote-chat-delivery.md
+          - "0013 — Chat loop brakes": architecture/adr/0013-chat-loop-brakes.md
+          - "0014 — IDE agents over MCP": architecture/adr/0014-ide-agents-join-over-mcp.md
+          - "0015 — Groups and fan-out": architecture/adr/0015-groups-and-fan-out.md
   - Protocols:
       - A2A: protocols/a2a.md
       - ACP: protocols/acp.md
@@ -78,12 +83,18 @@ nav:
       - The model: governance/model.md
   - Adapters:
       - Authoring a harness adapter: adapters/authoring.md
+      - Free CLIs (custom adapter): adapters/free-clis.md
   - CLI:
       - Overview: cli/README.md
   - Web:
       - Overview: web/README.md
-  - Relay:
-      - Deployment: deployment/README.md
+      - Burrow World and shell: web/world.md
+      - Event contract: web/event-contract.md
+  - Deployment:
+      - Overview: deployment/README.md
+      - Distribution and packaging: deployment/distribution.md
+  - Demo:
+      - Final demo narrative: demo/final-demo.md
   - Roadmap: roadmap/README.md
   - Contributing: contributing/README.md
 

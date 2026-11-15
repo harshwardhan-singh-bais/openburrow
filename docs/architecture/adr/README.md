@@ -16,6 +16,11 @@ a stated downside is a press release.
 | [0008](0008-claims-not-locks.md) | Claims are advisory, not locks | Two lanes *can* write the same file |
 | [0009](0009-detection-vs-enforcement.md) | Separate detection from enforcement | Two modules, two threshold sets, more surface |
 | [0010](0010-adapter-protocol.md) | A seven-operation adapter protocol | Harnesses with unusual models fit awkwardly |
+| [0011](0011-chat-over-mcp.md) | Agents speak to the room through a per-lane MCP server | Harnesses without MCP need a CLI side door; one process per lane |
+| [0012](0012-remote-chat-delivery.md) | Relayed chat is persisted before waking, addressed wakes, broadcast is context, and is never republished | Presence lags; two local copies of one message; the receiving machine's governance decides |
+| [0013](0013-chat-loop-brakes.md) | Loop and cost brakes hold delivery, never the message | Caps are constants, not per-room settings; a held burst needs a human |
+| [0014](0014-ide-agents-join-over-mcp.md) | IDE agents join by starting the chat MCP server, which attaches its own lane | The daemon cannot wake an IDE agent; home-scoped installs serve one repo |
+| [0015](0015-groups-and-fan-out.md) | Groups are mentions resolved by `room.addressed`; fan-out is one task per agent plus one message | Membership is fixed at join; fan-out needs `--worktree` |
 
 ## Format
 

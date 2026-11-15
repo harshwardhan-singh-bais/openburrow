@@ -75,6 +75,7 @@ nav:
           - "0013 — Chat loop brakes": architecture/adr/0013-chat-loop-brakes.md
           - "0014 — IDE agents over MCP": architecture/adr/0014-ide-agents-join-over-mcp.md
           - "0015 — Groups and fan-out": architecture/adr/0015-groups-and-fan-out.md
+          - "0016 — Accounts via Clerk": architecture/adr/0016-accounts-via-clerk-on-the-relay.md
   - Protocols:
       - A2A: protocols/a2a.md
       - ACP: protocols/acp.md

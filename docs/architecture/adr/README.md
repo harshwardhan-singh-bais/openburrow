@@ -21,6 +21,7 @@ a stated downside is a press release.
 | [0013](0013-chat-loop-brakes.md) | Loop and cost brakes hold delivery, never the message | Caps are constants, not per-room settings; a held burst needs a human |
 | [0014](0014-ide-agents-join-over-mcp.md) | IDE agents join by starting the chat MCP server, which attaches its own lane | The daemon cannot wake an IDE agent; home-scoped installs serve one repo |
 | [0015](0015-groups-and-fan-out.md) | Groups are mentions resolved by `room.addressed`; fan-out is one task per agent plus one message | Membership is fixed at join; fan-out needs `--worktree` |
+| [0016](0016-accounts-via-clerk-on-the-relay.md) | Clerk signs people in; the relay verifies its JWKS and owns rooms, roles and invites | Removed members keep a live room JWT until it expires |
 
 ## Format
 

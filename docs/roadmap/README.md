@@ -262,6 +262,33 @@ See `FEATURE_STATUS.md`, Part III, for the full list, and
 `scripts/falsify_stage12.py` for the 13-row pass that shows each new test failing
 against the code it replaced.
 
+### Stage 12b — More terminal harnesses, and IDE agents over MCP
+
+**Delivers:** adapters for Cursor CLI (`cursor-agent`), GitHub Copilot CLI, Amp,
+Qwen Code, Kilo Code CLI, Kiro CLI, and Cline CLI, each joined to the room's chat
+MCP server. Also `burrow mcp install <client>` for sidebar agents (Cursor, VS Code
+Copilot Chat, Cline, Kilo Code, Roo, Windsurf, Antigravity, and others), which
+join through the `ide` lane they attach themselves. See ADR 0014.
+
+**Verified by:** `test_new_harnesses.py` (every adapter reaches the server, and
+installs keep the user's other servers) and `test_chat_mcp_join.py`. An IDE-style
+stdio join was run against a live daemon: the lane appeared, posted, and left on
+exit. None of the seven CLIs has been run for real yet.
+
+### Stage 12c — Swarm ergonomics
+
+**Delivers:** `burrow up` (the dashboard plus one split pane per agent, via
+Windows Terminal or tmux), a room pane and command line in `burrow tui`, `@group`
+mentions, fan-out (`chat.fan`, from the CLI, the TUI and the dashboard chat), and
+the dashboard's repo picker. It also
+fixes `burrow open` pressing Enter inside the typed burst, which TUIs read as a
+paste. See ADR 0015.
+
+**Verified by:** `test_pane_delivery.py`, the fan-out case in `test_room_chat.py`
+(real daemon), `test_tui_room.py`
+(a headless Textual run), the group case in `test_new_harnesses.py`, and
+`repo-discovery.test.ts`. `burrow up` has not been run in a real terminal.
+
 ### Stage 13 — Credential isolation and spawn policy
 
 **Delivers:** per-lane environment slices, `build_spawn_spec` purity, the policy gate,

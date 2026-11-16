@@ -38,6 +38,12 @@ boundary.
 | **Local privilege escalation via the daemon socket** | `0600` applied explicitly, not left to the umask |
 | **Tampered share link** | HMAC-SHA256 with constant-time comparison; expiry enforced |
 | **Relay running without auth** | Startup refuses in production without a JWT secret |
+| **A web page driving the dashboard API (CSRF, DNS rebinding)** | `apps/web/src/proxy.ts`: unknown `Host` → 421; cross-site `Sec-Fetch-Site`/`Origin` on a write → 403 |
+| **Dashboard exposed off loopback without auth** | The API refuses every non-loopback request unless `OPENBURROW_WEB_TOKEN` is set; `compose.prod.yml` will not start without it |
+| **XSS in the dashboard** | Per-request nonce CSP with `strict-dynamic`, no `unsafe-inline` scripts, `frame-ancestors 'none'` |
+| **Oversized request bodies** | Every API body is capped at 1 MiB while streaming → 413 |
+| **Internal detail in error responses** | Unexpected errors return only a code in production; the relay's address never reaches the browser |
+| **Known-vulnerable dependencies** | CI `audit` job runs `npm audit` and `pip-audit` on every push; Dependabot opens upgrade PRs weekly |
 
 ### Out of scope
 

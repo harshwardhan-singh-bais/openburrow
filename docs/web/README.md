@@ -98,8 +98,8 @@ possible.
 cd apps/web
 npm install
 npm run dev            # http://localhost:3000
-npm run build          # production; 22 routes
-npm run test           # vitest, 155 tests
+npm run build          # production; includes 24+ API route handlers
+npm run test           # vitest, 171 tests across 9 files
 npm run lint           # eslint
 npm run typecheck      # tsc --noEmit
 ```
@@ -121,10 +121,31 @@ OPENBURROW_WEB_RELAY_URL=http://localhost:8787 npm run dev
 | Yjs | See above. |
 | Server components for the dashboard | The lane list and session header are server-rendered, so the first paint has data rather than a spinner. |
 
+## Burrow World shell
+
+The dashboard opens on a persistent rail with Burrow World (voxel 3D session view),
+Chat Room, Plan, Changes, Ship (Review and Ship), Git View, Approvals, Negotiation
+Theatre, Governance Wall, Recovery Center, Brain and Lessons, Handoff Center, Audit,
+Policy, Security, Agents, Team, Usage, Metrics, Digest, Notifications, Harness Hub,
+Registry, Integrations, Reels, Share Manager, Relay, Logs, Chaos Lab, Companion,
+System, Preferences, Setup and Landing. See [world.md](world.md) for the scene
+architecture and [event-contract.md](event-contract.md) for the event-to-UI mapping.
+
+The browser never dials the daemon socket. Next route handlers relay every daemon
+call; `proxy.ts` enforces same-origin on mutating `/api` requests, issues an
+HttpOnly SameSite=Strict `openburrow_session` cookie, and honours an optional
+`OPENBURROW_WEB_TOKEN` bearer lock. Live bus events arrive over SSE
+(`/api/sessions/{id}/stream`, server-side `bus.tail` relay) with the original
+cursor poll kept as fallback. `scripts/generate_event_schema.py` mirrors every
+Python `event_type=` literal into `src/lib/event-schema.generated.ts` so the
+dashboard and daemon cannot drift silently.
+
 ## Status
 
-**Built and serving.** Seven pages and fifteen API routes; `npm run build` produces
-22 routes and the dev server serves them.
+**Built and serving.** The shell adds the world/pro views, session surfaces,
+control-plane pages and World v2 interactions described in [world.md](world.md);
+the `browser`-marked E2E exercises the live dashboard against a real daemon,
+including Ship, Git, Brain, Handoffs, Policy, Logs and the demo World tour.
 
 The replay viewer is the part with no backend dependency: an exported reel is a
 self-contained `index.html` with no external references, so it opens from the
@@ -132,5 +153,5 @@ filesystem or from any static host. The dashboard needs a daemon for live data a
 degrades to a "daemon is not answering" panel without one, which is what makes the
 build safe in CI.
 
-The test suite is 155 vitest tests across six files. See
+The test suite is 171 vitest tests across nine files. See
 [../guides/running.md](../guides/running.md) for how to run each surface.

@@ -107,6 +107,14 @@ openburrow-relay --host 0.0.0.0 --port 8787
 | `OPENBURROW_SANDBOX_NETWORK=allow` | Lanes unrestricted by default in a shared deployment. |
 | `OPENBURROW_CHAOS_ENABLED=true` | Chaos flags inject failures. Never in production. |
 
+The web dashboard has its own hard requirements in `docker/compose.prod.yml`, which
+refuses to start without them:
+
+| Variable | Why |
+|---|---|
+| `OPENBURROW_WEB_TOKEN` | The dashboard can start agents. Off loopback its API refuses every request without this bearer. Generate with `openssl rand -hex 32`, open `https://<host>/?token=<value>` once, and it becomes an HttpOnly cookie. |
+| `OPENBURROW_WEB_ORIGIN` | Also becomes `OPENBURROW_WEB_ALLOWED_HOSTS`. Any other `Host` header gets a 421, which is what defeats DNS rebinding. |
+
 These are startup errors rather than warnings because a warning in a log is a warning
 nobody reads, and each of them is a security control rather than a preference.
 
@@ -126,6 +134,10 @@ location / {
     proxy_read_timeout 3600s;   # long-lived session sockets
 }
 ```
+
+Serve the dashboard over HTTPS only. Its auth cookie is `Secure` in production, and
+`Strict-Transport-Security` is sent on every response, so plain HTTP will not log in.
+Forward `Host` unchanged (as above): the host allowlist checks it.
 
 `proxy_read_timeout` matters: the default 60s will drop a WebSocket that is idle while
 a lane is thinking, and the client will reconnect — which looks like flapping.
@@ -187,7 +199,8 @@ of its value — and `RadarStats.judge_coverage` reports `0.0` with
 `semantic_available=False`, so a report cannot claim semantic coverage it did not
 have.
 
-**3. Distribution.** Python does not produce a single static binary
+**3. Distribution.** See [distribution.md](distribution.md) for the wheel,
+npm, cargo, and Homebrew packaging paths. Python does not produce a single static binary
 ([ADR 0005](../architecture/adr/0005-python-not-rust.md)). Options, in order:
 
 - `uv tool install` from a local wheelhouse — the supported path.
@@ -238,3 +251,56 @@ everyone believes it is being watched.
 `scripts/smoke_test.py` is the one that matters. It stands up two real A2A servers,
 does a real HTTP round trip, runs a real negotiation, and asserts the governance
 invariants. It is fast enough to run as a deployment gate.
+
+## Scale: how many agents and members were actually measured
+
+The group-chat plan asks for two numbers rather than an assumed ceiling: the
+largest number of lanes one machine handled, and a relay load test with 4–10
+members. Both are measured, and a number that was not measured is written as
+not measured.
+
+### Lanes on one machine (measured)
+
+Test: `packages/openburrow-daemon/tests/test_room_scenarios.py::test_scaling_lanes_start_and_chat`,
+which starts N mock lanes in one room and checks unique A2A endpoints, per-lane
+worktrees, and that one human message is delivered to all N. N comes from
+`OPENBURROW_SCALE_N` (default 20).
+
+| Machine | N | Result | Wall time |
+|---|---|---|---|
+| Windows 11, authoring laptop (2026-12-20) | 20 | passed | 17 s |
+| same | 30 | passed | 20 s |
+| same | 50 | passed | 32 s |
+| same | 80 | **failed** — lanes did not all start within the test's 60 s budget | — |
+
+So the honest figure for this machine is **50 lanes**; 80 is past its budget, not
+proven impossible. Real harnesses cost far more per lane than the mock (process
+memory and API latency), so treat 50 as a ceiling for the plumbing, not a
+promise for five real Claude Code lanes on a small laptop. The resource brake
+(`_resource_loop`) reports CPU and memory pressure and pauses new lane admission
+rather than imposing a hidden count cap.
+
+### Relay fan-out with 4–10 members
+
+Script: `scripts/relay_load_test.py`. It needs a relay backed by Postgres
+(anything in this guide) and its admin key:
+
+```bash
+python scripts/relay_load_test.py \
+  --url http://127.0.0.1:8787 \
+  --admin-key "$OPENBURROW_RELAY_ADMIN_KEY" \
+  --members 6 --events 25
+```
+
+It creates a throwaway room, admits `--members` WebSocket members, has each
+publish `--events` room events, and reports JSON with accepted vs delivered
+counts, lost events, and p50/p95/max fan-out latency in ms. It exits non-zero if
+any delivery is lost.
+
+CI gate: `packages/openburrow-relay/tests/test_postgres_e2e.py::test_relay_load_four_to_ten_members`
+runs it for 4 and 10 members against a live Docker Postgres and asserts zero loss.
+Run the script on your deployment host and paste the JSON here:
+
+> **Not measured yet on this machine** — the authoring machine had no Docker and
+> no Postgres, so the relay load test was skipped there (`3 skipped`). Do not
+> read a number into this section until someone records one from a real relay.

@@ -31,7 +31,7 @@ that call site is unusually blunt.
 
 Consequences worth knowing:
 
-- The TUI, `burrow report`, the audit export, the replay, and the metrics all read
+- The TUI, `burrow observability report`, the audit export, the replay, and the metrics all read
   the same log. A replay cannot disagree with what happened, because there is
   nothing for it to disagree *with*.
 - The CRDT document in `openburrow-brain` is a **projection**, not a record. If it
@@ -294,7 +294,7 @@ exit non-zero, but they are different events — the first is the system working
 the second is the system being set up wrong. Collapsing them into `1` would make a
 CI job that asserts "no governance violations occurred" impossible to write.
 
-**The TUI is not the primary surface.** `burrow watch` renders the same data as
+**The TUI is not the primary surface.** `burrow observability watch` renders the same data as
 plain ANSI, so it works over any terminal and degrades gracefully when piped.
 
 ### `openburrow-relay`

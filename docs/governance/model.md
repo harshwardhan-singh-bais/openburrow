@@ -192,7 +192,7 @@ append-only table. Records carry:
 - the outcome, and for a refusal, which check failed
 - the trust boundary the call crossed
 
-`burrow audit --delegation <id>` renders the chain. `burrow audit --export` produces
+`burrow governance audit` `--delegation <id>` renders the chain. `burrow governance audit` `--export` produces
 JSONL, CSV, or HTML.
 
 Two properties make it usable as evidence:
@@ -202,7 +202,7 @@ anything the operators could not see, because there is only one log.
 
 **Refusals are first-class events.** A governance layer that is working looks like a
 governance layer that is working, not like an absence of events. `governance.blocked`
-is surfaced in `burrow watch`, counted in `burrow report`, and exported in the audit.
+is surfaced in `burrow observability watch`, counted in `burrow observability report`, and exported in the audit.
 The worst outcome for a system like this is that it silently prevents things and
 nobody notices, because then it gets switched off as "not doing anything".
 

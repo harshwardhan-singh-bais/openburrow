@@ -148,8 +148,8 @@ cd ~/code/my-project
 burrow init                         # writes openburrow.yaml, seeds AGENTS.md
 burrow doctor                       # tells you which harnesses are actually installed
 
-burrow session start --template pair
-burrow watch
+burrow session start --name first --harness mock
+burrow observability watch
 ```
 
 `burrow doctor` is the honest one. It reports which of the ten supported harnesses
@@ -159,12 +159,12 @@ not, so `openburrow.yaml` never claims a capability the machine does not have.
 ### What it looks like
 
 ```
-$ burrow session start --name auth-refactor --template pair
+$ burrow session start --name auth-refactor --lanes "alice:claude-code:implementer,bob:gemini:reviewer"
   session  auth-refactor  (sess_01M2J8VPB5WKGM10QRRSVPZK1Q)  running
   lanes    alice  claude-code  implementer  → 127.0.0.1:50914
            bob    codex        reviewer     → 127.0.0.1:50917
 
-$ burrow watch
+$ burrow observability watch
   lanes
     alice  claude-code  implementer  running   12 msgs   implement token rotation
     bob    codex        reviewer     thinking   9 msgs   review src/api/routes.py
@@ -177,7 +177,7 @@ $ burrow watch
     4201  governance.blocked  lane_01M2J8…  redelegation denied: scope would widen
     4204  task.completed      lane_01M2J8…  review approved with 2 comments
 
-$ burrow report --session auth-refactor
+$ burrow observability report auth-refactor
   duration            18m 42s
   lanes               2   messages 21
   collaboration       negotiation precision 0.83   message effectiveness 0.71
@@ -190,7 +190,7 @@ attempted that would have widened scope beyond what the delegator held. It was
 refused, and the refusal is in the audit log with the chain that produced it:
 
 ```
-$ burrow audit --delegation del_01M2J8…
+$ burrow governance audit --delegation del_01M2J8…
   del_01M2J8…  alice → bob
     authorised by    maya (human)
     requested        fs:write:src/api/**, fs:read:src/**
@@ -314,7 +314,7 @@ openburrow/
 | Choice | Why this and not the alternative |
 |---|---|
 | **uv** | Workspace monorepo with 11 members, one lockfile, reproducible. Also gives `uvx` for the zero-install story. |
-| **Typer + Rich + Textual** | Typer for the command surface, Rich for output, Textual for the dashboard. The TUI is optional — `burrow watch` renders the same data as plain ANSI so it works over any terminal and in CI logs. |
+| **Typer + Rich + Textual** | Typer for the command surface, Rich for output, Textual for the dashboard. The TUI is optional — `burrow observability watch` renders the same data as plain ANSI so it works over any terminal and in CI logs. |
 | **asyncio daemon** | The workload is waiting on subprocesses, sockets, and file watchers. Threads would be a poor fit and would make the PTY handling much harder. |
 | **SQLModel** | SQLAlchemy's engine plus Pydantic's validation, in one declaration. The domain models are the same objects that get persisted and serialised to the wire. |
 | **SQLite (WAL) locally** | Zero-config, single file, and WAL means readers never block the writer. Postgres is a first-class option via the same SQLModel layer, and is required for the relay. |

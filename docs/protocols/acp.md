@@ -148,7 +148,7 @@ move index. `NegotiationExchange.add_move()` resolves the exchange automatically
 lane_alice propose → lane_bob counter → lane_alice counter → lane_bob accept
 ```
 
-`summarise_exchange()` produces the one-line form used in `burrow report` and the
+`summarise_exchange()` produces the one-line form used in `burrow observability report` and the
 reel timeline.
 
 ## Negotiation is not mediation
@@ -173,7 +173,7 @@ cost:
 A precision near zero means the Radar is crying wolf and the negotiations are
 overhead. A precision near one with very few negotiations means the Radar is too
 conservative. Neither number is meaningful alone, which is why
-`false_positive_negotiations` is tracked separately and `burrow report` prints both.
+`false_positive_negotiations` is tracked separately and `burrow observability report` prints both.
 
 ## Configuration
 

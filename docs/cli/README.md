@@ -1,7 +1,8 @@
 # CLI reference
 
-`burrow` is the control surface. Every command is a thin wrapper over an IPC call
-to the daemon; nothing holds state of its own.
+`burrow` is the control surface. Most commands are thin wrappers over an IPC call
+to the daemon. The workspace commands — `init`, `doctor`, `config`, `adapters`,
+`version` — are daemon-free and work before anything has been started.
 
 ```bash
 burrow [GLOBAL OPTIONS] COMMAND [ARGS]...
@@ -49,7 +50,7 @@ instead of silently masquerading as a governance refusal.
 ```bash
 # a CI gate that means what it says
 burrow session start --json > session.json
-burrow report --session "$(jq -r .id session.json)" --json > report.json
+burrow observability report "$(jq -r .id session.json)" --json > report.json
 test "$(jq -r '.governance.unresolved_flags' report.json)" = "0"
 ```
 
@@ -59,7 +60,7 @@ test "$(jq -r '.governance.unresolved_flags' report.json)" = "0"
 burrow init [--name NAME] [--force]
 burrow doctor [--fix] [--json]
 burrow version [--check]
-burrow config show | validate
+burrow config show | validate | migrate [--write | --check]
 burrow adapters list | health [HARNESS]
 ```
 
@@ -72,11 +73,26 @@ adapters, protocols, then optional network — and stops reporting on a category
 prerequisite failed, because a failure caused by an earlier failure is noise. `--fix`
 repairs what can be repaired automatically and says what it could not.
 
+`config migrate` upgrades `openburrow.yaml` to the schema version this build
+understands. It **reports rather than rewrites** unless `--write` is given, because
+the write is a full re-serialisation and YAML comments do not survive it; the
+previous file is kept as `.bak`. `--check` is the same plan with the exit code
+flipped, so a CI job can assert that the committed configuration is current.
+
+It refuses a file that declares a version *newer* than this build rather than
+writing the number down, because a newer schema may have changed what an existing
+key means — and it derives the file's path without parsing it, so it still runs in
+the repo whose config is the thing that is broken. That is the case it exists for:
+`burrow config migrate` is what `openburrow.yaml` schema errors tell you to run.
+
+Keys this build does not model are preserved and reported, not dropped. Set
+`OPENBURROW_STRICT_CONFIG=true` to make them a hard error instead.
+
 ## Daemon
 
 ```
-burrow daemon start [--foreground] [--port N]
-burrow daemon stop | restart | status | logs
+burrow daemon start [--foreground] [--no-wait]
+burrow daemon stop | restart | status | health | logs
 ```
 
 `start` detaches by default: it re-execs itself with `--foreground` and returns, so
@@ -87,11 +103,12 @@ file exists, the process does not, and every subsequent command fails confusingl
 ## Sessions and lanes
 
 ```
-burrow session start [--name NAME] [--template T] [--lanes N]
-burrow session list | show [SESSION] | watch [SESSION] | close [SESSION]
-burrow lane start --session S --name N --harness H --role R
-burrow lane list | stop
-burrow ask --lane L "prompt" [--wait]
+burrow session start [--name NAME] [--lanes SPEC | --harness H]
+burrow session list [--all] | show [SESSION] | watch [SESSION] | close [SESSION]
+burrow session resume [SESSION]
+burrow session lane start SESSION --name N --harness H --role R
+burrow session lane list SESSION | stop SESSION LANE
+burrow session ask LANE "prompt" [--wait]
 ```
 
 `ask --wait` is worth explaining: it is not a custom blocking call. The task moves to
@@ -102,10 +119,11 @@ lane is local or on the other side of the relay.
 ## Coordination
 
 ```
-burrow take STEP | claim PATH | release PATH | claims
-burrow offer PATH --from L --to L
-burrow handoff STEP --to L [--force]
-burrow plan show | edit | diff
+burrow coordination take STEP | claim PATH | release PATH | claims
+burrow coordination offer STEP TEAMMATE [--from L]
+burrow coordination handoff STEP --to L [--force]
+burrow coordination handoff-assign STEP --to TEAMMATE
+burrow coordination plan show | edit | generate | diff
 ```
 
 `take` versus `offer` is the split worth knowing:
@@ -119,9 +137,9 @@ burrow plan show | edit | diff
 ## Governance
 
 ```
-burrow audit [--session S] [--delegation D] [--export PATH --format jsonl|csv|html]
-burrow approvals list | respond ID --approve|--deny [--note TEXT]
-burrow policy show | test --lane L --command "CMD"
+burrow governance audit [SESSION] [--delegation D] [--export PATH --format jsonl|csv|html]
+burrow governance approvals list | respond ID --approve|--deny [--note TEXT]
+burrow governance policy show | test --lane L --command "CMD"
 ```
 
 `audit` reads only the immutable bus log, so a compliance export cannot contain
@@ -134,8 +152,8 @@ be blocked" should not require trying it.
 ## Knowledge
 
 ```
-burrow brain list [--path P] [--all] | add | retire ID | export | diff
-burrow lessons list | retire ID
+burrow knowledge brain list [--path P] [--all] | add | retire ID | export | diff
+burrow knowledge lessons list | retire ID | promote
 ```
 
 `brain diff` compares the Brain against `AGENTS.md` and reports what would change, so
@@ -144,12 +162,14 @@ exporting is a reviewed operation rather than a surprise.
 ## Observability
 
 ```
-burrow watch [SESSION] [--interval S]
-burrow logs [--lane L] [--bus-only] [--follow]
-burrow report [--session S] [--json]
-burrow export PATH [--format json|jsonl|html]
-burrow replay [SESSION] [--speed N] [--from T]
-burrow tui [--session S]
+burrow observability watch [SESSION] [--interval S] [--once]
+burrow observability logs [--lane L] [--bus-only] [--follow] [--limit N]
+burrow observability report [SESSION] [--json]
+burrow observability standup [SESSION] [--email]
+burrow observability message "TEXT" [--intent inform|propose|counter|...]
+burrow observability export SESSION --output DIR [--sign]
+burrow observability replay SESSION [--speed N] [--from SEQ]
+burrow observability tui [--session S]
 ```
 
 `watch` uses ANSI in-place refresh rather than a full TUI, so it works over any
@@ -166,16 +186,17 @@ install it rather than an import traceback.
 ## Patterns
 
 ```bash
-# start a pair, watch it, and get a report — the common loop
-burrow session start --template pair && burrow watch
+# start a session, watch it, and get a report — the common loop
+burrow session start --name pair --lanes "alice:claude-code:implementer,bob:gemini:reviewer"
+burrow observability watch
 
 # what did governance refuse today?
-burrow audit --export ./audit.jsonl --format jsonl
+burrow governance audit --export ./audit.jsonl --format jsonl
 grep '"outcome": "denied"' ./audit.jsonl
 
 # is this command going to be blocked?
-burrow policy test --lane alice --command "git push --force"
+burrow governance policy test --lane alice --command "git push --force"
 
 # CI: fail if any governance flag went unresolved
-burrow report --json | jq -e '.governance.unresolved_flags == 0' > /dev/null
+burrow observability report --json | jq -e '.governance.unresolved_flags == 0' > /dev/null
 ```

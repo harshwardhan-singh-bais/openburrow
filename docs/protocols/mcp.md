@@ -71,7 +71,7 @@ The spawn-spec check is the strongest thing available, and it works because
 environment, and working directory **before** anything executes. A builder with side
 effects could not be inspected, which would make the gate advisory.
 
-`burrow policy test --lane alice --command "rm -rf /"` dry-runs the gate, so the
+`burrow governance policy` `test --lane alice --command "rm -rf /"` dry-runs the gate, so the
 answer to "would this be blocked" is available without trying it.
 
 ## What this does not cover

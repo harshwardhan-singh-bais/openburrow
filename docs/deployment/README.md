@@ -16,22 +16,31 @@ uv tool install openburrow
 cd ~/code/my-project
 burrow init
 burrow doctor
-burrow session start --template pair
+burrow session start --name first --harness mock
 ```
 
 State lives in `.openburrow/` inside the repository:
 
 ```
 .openburrow/
-├── burrow.sqlite        # bus log, sessions, lanes, tasks, audit
-├── burrow.sock          # IPC endpoint (a named pipe on Windows)
-├── burrow.pid
-├── worktrees/           # one git worktree per lane
+├── .gitignore           # contains `*` — the runtime dir ignores itself
+├── burrow.db            # bus log, sessions, lanes, tasks, audit (SQLite, WAL)
+├── burrow.db-wal        # WAL sidecar; copy it with the database or lose writes
+├── burrow.pid           # written while the daemon runs
 ├── casts/               # session reel recordings
-└── reels/               # exported reel bundles
+├── checkpoints/         # resume points for `burrow session resume`
+├── logs/                # daemon logs
+├── reels/               # exported reel bundles
+├── tmp/                 # scratch
+└── worktrees/           # one git worktree per lane
 ```
 
-Add `.openburrow/` to `.gitignore` — `burrow init` does this for you.
+On Windows the IPC endpoint is a named pipe rather than a file in this directory,
+so nothing named `burrow.sock` appears.
+
+You do not need to add `.openburrow/` to your own `.gitignore`: `burrow init`
+writes a `.openburrow/.gitignore` containing `*`, so the runtime directory ignores
+itself and your repository's `.gitignore` is left alone.
 
 **Worktrees are the isolation boundary.** Each lane gets its own git worktree, so two
 lanes editing the same file do not corrupt each other's checkout. They are created
@@ -84,7 +93,7 @@ history.
 export OPENBURROW_RELAY_JWT_SECRET="$(openssl rand -base64 48)"
 export OPENBURROW_DATABASE_URL="postgresql+asyncpg://user:pw@host/openburrow"
 
-burrow relay serve --host 0.0.0.0 --port 8787
+openburrow-relay --host 0.0.0.0 --port 8787
 ```
 
 ### Production invariants are enforced, not documented
@@ -123,8 +132,13 @@ a lane is thinking, and the client will reconnect — which looks like flapping.
 
 ### Database
 
-`burrow relay migrate` applies the schema. Alembic migrations live in
-`packages/openburrow-core/src/openburrow/core/db/migrations/`.
+There is **no migration command and no migration tree**. The relay creates its own
+five tables on connect when schema auto-creation is enabled, which is what makes a
+fresh database work. Its own `store.py` says so plainly: *"This is not a migration
+system. A relay deployment that needs schema changes wants Alembic; this exists so a
+fresh database works."* `alembic` is declared as a dependency of `openburrow-core`,
+but no migrations have been written, so a schema change today means writing the
+migration first.
 
 The relay's database is **separate** from any daemon's local SQLite. It has its own
 tenancy model and its own retention, and reconciling a relay's history with a

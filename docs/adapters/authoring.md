@@ -126,7 +126,7 @@ stale process and nobody knows where it came from.
 
 `status()` is called by the supervisor to decide whether a lane is healthy. Reporting
 `RUNNING` for a process that has exited means the supervisor never restarts it and the
-lane silently stops producing output — the failure mode where `burrow watch` shows a
+lane silently stops producing output — the failure mode where `burrow observability watch` shows a
 lane that looks fine and is doing nothing.
 
 ## The two hooks

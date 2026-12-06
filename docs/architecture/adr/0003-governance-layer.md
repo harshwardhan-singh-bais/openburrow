@@ -75,10 +75,10 @@ human anchor). A schema cannot enforce any of that.
 **Benefits:**
 
 - The accountability question has an answer that a non-engineer can follow:
-  `burrow audit --delegation <id>` prints the chain, who authorised it, what was
+  `burrow governance audit` `--delegation <id>` prints the chain, who authorised it, what was
   requested, what was held, and what was refused.
 - The refusal path is a first-class outcome. `governance.blocked` events are
-  recorded, surfaced in `burrow watch`, and counted in `burrow report` — so a
+  recorded, surfaced in `burrow observability watch`, and counted in `burrow observability report` — so a
   governance layer that is doing its job looks like it is doing its job rather
   than like an absence of events.
 - The gap is closed for *any* A2A peer, not just OpenBurrow lanes. The ledger's

@@ -53,7 +53,7 @@ races, version skew) are the failure modes this system can least afford.
   easier to ship than a binary.
 - **Startup latency.** Importing Pydantic, SQLModel, and LiteLLM takes real time.
   Mitigated by deferring the two expensive imports (`openburrow.daemon` inside the
-  daemon commands, `textual` inside `burrow tui`), which keeps `burrow --help`
+  daemon commands, `textual` inside `burrow observability tui`), which keeps `burrow --help`
   fast, and by making the daemon long-lived so the CLI's import cost is per
   invocation rather than per operation.
 - **Type checking is opt-in enforcement.** `mypy --strict` is configured and run in

@@ -68,7 +68,7 @@ apps/web/app/(dashboard)/...
 ```
 
 Needs a running relay. Shows live lanes across a team, with the same data
-`burrow watch` shows locally.
+`burrow observability watch` shows locally.
 
 ### The CRDT
 
@@ -98,15 +98,17 @@ possible.
 cd apps/web
 npm install
 npm run dev            # http://localhost:3000
-npm run build          # production
-npm run export         # static replay viewer only
+npm run build          # production; 22 routes
+npm run test           # vitest, 155 tests
+npm run lint           # eslint
+npm run typecheck      # tsc --noEmit
 ```
 
 The relay must be running for the dashboard:
 
 ```bash
-burrow relay serve --port 8787
-OPENBURROW_RELAY_URL=http://localhost:8787 npm run dev
+openburrow-relay --host 127.0.0.1 --port 8787
+OPENBURROW_WEB_RELAY_URL=http://localhost:8787 npm run dev
 ```
 
 ## Stack
@@ -121,10 +123,14 @@ OPENBURROW_RELAY_URL=http://localhost:8787 npm run dev
 
 ## Status
 
-**Not yet built.** `apps/web/` is an empty directory tree. The replay viewer is the
-priority, because it is the piece that makes reels useful to people who are not
-running the CLI, and because it has no backend dependency and therefore no
-prerequisites.
+**Built and serving.** Seven pages and fifteen API routes; `npm run build` produces
+22 routes and the dev server serves them.
 
-The relay dashboard depends on `openburrow-relay`, which is also not yet built. See
-[../roadmap/README.md](../roadmap/README.md) for the sequence.
+The replay viewer is the part with no backend dependency: an exported reel is a
+self-contained `index.html` with no external references, so it opens from the
+filesystem or from any static host. The dashboard needs a daemon for live data and
+degrades to a "daemon is not answering" panel without one, which is what makes the
+build safe in CI.
+
+The test suite is 155 vitest tests across six files. See
+[../guides/running.md](../guides/running.md) for how to run each surface.

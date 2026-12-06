@@ -267,7 +267,7 @@ against the code it replaced.
 **Delivers:** per-lane environment slices, `build_spawn_spec` purity, the policy gate,
 and the custom-adapter trust gate.
 
-**Verified by:** a lane never sees another lane's keys; `burrow policy test` dry-runs
+**Verified by:** a lane never sees another lane's keys; `burrow governance policy` `test` dry-runs
 the gate.
 
 **Design note:** `build_spawn_spec` is pure — it returns the exact command, arguments,
@@ -453,7 +453,7 @@ non-zero, but they are different events — the first is the system working, the
 is the system being set up wrong. Collapsing them into `1` would make a CI job that
 asserts "no governance violations occurred" impossible to write.
 
-**The TUI is not the primary surface.** `burrow watch` renders the same data as plain
+**The TUI is not the primary surface.** `burrow observability watch` renders the same data as plain
 ANSI, so it works over any terminal and degrades gracefully when piped.
 
 ---
@@ -480,18 +480,25 @@ Deliberately not numbered, because they are additive rather than sequential:
 | V — Coordination | 15–17 | **Built.** Claims, plan, Radar. |
 | VI — Memory | 18–19 | **Built.** Anchoring, corroboration, lessons, eviction, AGENTS.md, CRDT. |
 | VII — Observability | 20–22 | **Built.** Bus, file watching, reels, CLI, TUI, daemon. |
-| After | — | Frontend, relay, and test suites outstanding. |
+| After | — | Frontend builds (22 routes) and the relay has 7 test files. Packaged distributions and `docker build` are outstanding. |
 
 > **Read this table as "the code exists", not as "you can use it".** The state
 > column records whether a stage is built, and every stage is. It does not record
-> whether anything can reach the result. Several cannot: the governance engine
-> passes all four invariants while `burrow governance audit` fails with
+> whether anything can reach the result.
+>
+> That distinction cost this project its sharpest defect. The governance engine
+> passed all four invariants while `burrow governance audit` failed with
 > `no handler for 'governance.audit'`, because 23 of the daemon methods the CLI
-> calls were never registered.
+> called were never registered. **All 23 are registered as of 2026-09-22** — the
+> daemon serves 52 methods against 46 CLI calls, and the difference is empty — and
+> `packages/openburrow-cli/tests/test_daemon_method_parity.py` fails if that
+> changes. The same defect class recurred one layer down and is also fixed:
+> `burrow config migrate`, the command `ConfigSchemaError`'s own hint tells you to
+> run, did not exist until this pass.
 >
 > [**FEATURE_STATUS.md**](../../FEATURE_STATUS.md) is the companion to this table.
-> It separates built from reachable from verified, names the 23 methods, and
-> records what was actually run.
+> It separates built from reachable from verified, and records what was actually
+> run — including a dated table of which of its own claims have been re-measured.
 
 ## Reading the code alongside this
 

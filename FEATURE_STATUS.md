@@ -2,6 +2,7 @@
 
 **What is built, what is reachable, what works, and what does not.**
 
+
 This document answers four questions about all 22 stages of the roadmap:
 
 | Question | Column |
@@ -12,10 +13,23 @@ This document answers four questions about all 22 stages of the roadmap:
 | What is left? | **Remaining** |
 
 These are deliberately four separate axes, because collapsing them is how a
-project ends up claiming a feature works when nothing can call it. The sharpest
-case in this codebase is the governance layer: its engine passes every invariant
-in the smoke test, and two of the three CLI commands that front it fail with
-`no handler for 'governance.audit'`.
+project ends up claiming a feature works when nothing can call it.
+
+> **Re-verified 2026-09-22.** This document was written on 2026-09-20 and several
+> of its headline findings have since been fixed. Re-measured, not re-read:
+>
+> | Claim below | 2026-09-20 | 2026-09-22 |
+> |---|---|---|
+> | Daemon methods the CLI calls that nothing serves | 23 | **0** — 52 registered, 46 called |
+> | Python tests | 410 | **810** passed, 3 skipped |
+> | `mypy packages` | 111 errors in 25 files | **clean**, 166 source files |
+> | Frontend (`apps/web`) | never built | **builds**, 22 routes; lint 0 problems; 157 tests |
+> | Packages with no tests at all | 6 of 11 | **5** of 11 |
+> | `docker build` | never built | **still never built** — no engine on this machine |
+>
+> Every correction below is marked inline. **Anything not marked was not
+> re-checked in this pass** and should be read as the 2026-09-20 state, which is
+> why the dates are kept rather than the numbers quietly replaced.
 
 ## Method
 
@@ -32,13 +46,15 @@ The evidence commands are in [Verification log](#verification-log) at the end.
 
 | | Count |
 |---|---|
-| Stages whose user-facing surface works end to end | **12** of 22 |
-| Stages built but unreachable, or only partly reachable | **8** |
-| Stages built but not exercised in this pass | **2** |
-| Leaf commands observed working | **18** |
-| Leaf commands observed failing | **12** |
-| Daemon methods the CLI calls that the daemon does not register | **23** |
-| Packages with no tests at all | **6** of 11 |
+| Stages whose user-facing surface works end to end | **12** of 22 *(2026-09-20; not re-measured)* |
+| Stages built but unreachable, or only partly reachable | **8** *(2026-09-20; the method gap behind most of it is closed)* |
+| Stages built but not exercised in this pass | **2** *(2026-09-20)* |
+| Leaf commands observed working | **18** *(2026-09-20)* |
+| Leaf commands observed failing | **12** *(2026-09-20; the wiring cause is gone — see below)* |
+| Daemon methods the CLI calls that the daemon does not register | **0** — 52 registered, 46 called |
+| Packages with no tests at all | **4** of 11 — a2a, acp, radar, reel *(brain left the list 2026-09-22)* |
+| Python tests | **866** passed, 3 skipped |
+| `mypy packages` | **clean**, 170 source files |
 
 Stage 10 moved out of "not exercised" in an earlier pass: the generic CLI
 adapter is now covered by 46 tests, including a real child process on a real
@@ -53,20 +69,28 @@ See [Part III](#part-iii--harnesses-stages-1013) for what that verification
 found: **twenty** defects across three stages, none of them visible by reading
 the code, and eight of them documented behaviour that was not true.
 
-The single most important number is the last-but-one. It is not a list of missing
-features; it is a list of features that exist and cannot be called. The 12
-observed failures are a subset of it — the remaining 11 methods were confirmed by
-diffing the registry against its callers rather than by running each command,
-because the method name never reaches a handler in either case.
+The number that mattered was the method gap, and it is now zero. It was never a
+list of missing features; it was a list of features that existed and could not be
+called. **Re-measured 2026-09-22 by reading both sides of the wiring**, which is
+the same method the original figure used:
+
+```
+daemon handlers registered : 52
+CLI methods called         : 46
+called but not served      : []
+```
+
+Closing it did **not** by itself re-run the 12 failing commands — that is a
+different axis, and the transcripts below are still the 2026-09-20 ones. What is
+established is that the cause those failures shared is gone.
 
 ---
 
-## The one structural finding
+## The one structural finding — **closed 2026-09-22**
 
 The daemon is a JSON-RPC server over a Unix socket (POSIX) or a named pipe
-(Windows). It registers **17** handlers. The CLI calls **40** distinct methods.
-
-23 of them have no server-side handler:
+(Windows). On 2026-09-20 it registered **17** handlers while the CLI called **40**
+distinct methods, so 23 of them had no server-side handler:
 
 ```
 approvals.list            governance.audit          plan.add_step
@@ -87,11 +111,17 @@ $ burrow governance audit smoke-1
   code: openburrow.bus_error
 ```
 
-The engine behind that method is complete and correct — the smoke test asserts
-all four delegation invariants and all of them pass. The method simply was never
-registered. This is not a roadmap gap; it is a wiring gap, and it is the reason
-the roadmap's own Status table (which says Stage 14 is "Built and verified")
-reads as more optimistic than the CLI does.
+The engine behind that method was complete and correct — the smoke test asserts
+all four delegation invariants and all of them passed. The method had simply
+never been registered. Not a roadmap gap; a wiring gap.
+
+**All 23 are registered now.** What keeps it closed is not the registrations —
+those can be lost again — but
+`packages/openburrow-cli/tests/test_daemon_method_parity.py`, which reads both
+sides and asserts the difference is empty, pins all 23 names so a scanner that
+silently stops finding anything cannot pass, and separately rejects a method name
+assembled at runtime, because a dynamic name would escape the parity check
+without failing it.
 
 **There is no `--no-daemon` escape hatch.** `burrow --no-daemon governance audit`
 fails identically, because `CliContext.require_daemon()` always dials the daemon
@@ -173,7 +203,7 @@ endpoint, its Agent Card URL, and its git worktree path.
 | 10 — Generic CLI adapter | ● | ● | ● | verified: 46 tests, real PTY round trip |
 | 11 — Claude Code, Codex, OpenCode, Crush | ● | ● | ◐ | mappings verified; real binaries not installed |
 | 12 — Gemini, Aider, Goose, custom | ● | ● | ◐ | contracts verified against upstream docs; binaries not installed here |
-| 13 — Credential isolation, spawn policy | ● | ● | ◐ | policy gate works; isolation unverified here |
+| 13 — Credential isolation, spawn policy | ● | ● | ● | isolation enforced centrally; gate runs before every spawn |
 
 **Stage 10 — the generic CLI adapter now works, and it did not before.** The
 roadmap claims this stage is "verified by exercising each interpretation path
@@ -383,11 +413,146 @@ regex made the check raise `IndexError` instead of asserting, which would have
 counted as a pass. That verdict is now reported separately as **WEAK**, because a
 revert that raises has not tested anything.
 
-**Stage 13 — the policy gate works.** `burrow governance policy test "git push
---force"` returns `✓ allowed (default)`. This is a local, deterministic path and
-it does not depend on the daemon. Per-lane credential slicing is asserted in the
-smoke test's governance section only indirectly; it was not independently
-verified here.
+**Stage 13 — credential isolation and the spawn gate.**
+
+| Deliverable | Built | Reachable | Works | Notes |
+|---|---|---|---|---|
+| Per-lane environment slices | ● | ● | ● | enforced centrally, not per adapter |
+| `build_spawn_spec` purity | ● | ● | ● | one producer, `prepare_spawn_spec` |
+| The policy gate | ● | ● | ● | `PolicyGate` in `openburrow-governance` |
+| The custom-adapter trust gate | ◐ | ◐ | ✗ | `prompt` mode still loads nothing |
+
+**Every adapter's `extra_env` read `os.environ` directly.** Seven of them, each
+one written by hand, each one looking correct on its own. `base_env` dutifully
+added only the variables a lane's template granted, and then every adapter's
+`extra_env` went straight to the ambient environment and handed the harness
+whatever provider keys it found there. A Crush lane received the Anthropic, OpenAI
+*and* Gemini keys whether or not its template mentioned any of them, so
+`env_passthrough` was a declaration that nothing enforced. The fix is not seven
+edits: it is one choke point. `is_credential_key` decides what counts as a
+credential, `granted_env` computes the intersection of what the harness declares
+it needs and what the lane granted, and `enforce_env_passthrough` runs on the
+**finished** spec inside `prepare_spawn_spec` — so it applies to every adapter,
+cooperating or not, and to credentials that never went through `extra_env` at all
+(`OpenCodeAdapter` takes its key from `settings`, which reads the same ambient
+environment). Enforcement drops and warns rather than raising: a hard failure
+would take down a lane whose template forgot one line, and the warning names the
+variable and the YAML to add.
+
+**The policy gate had four defects and the fourth is why the other three
+survived.** The rules lived inline in `burrow governance policy test`. A rule
+evaluator reachable only from a `--dry-run` subcommand is not a gate, it is a
+report about a gate — and no test of that subcommand could have caught that
+`config.policy.enforce` was read by nothing outside the CLI, or that
+`PolicyViolation`, whose docstring reads "The pre-execution policy gate blocked an
+action", was exported from `openburrow.core` and **never raised anywhere in the
+project**. The three that the extraction exposed:
+
+- **Risk tier resolution kept the *last* matching tier, not the highest.** The
+  inner `break` left the outer loop running, so the surviving value was whichever
+  tier came last in the dict. For the shipped defaults that is `low`, so
+  `git push --force` reported `low` risk and `would_require_approval: false` — the
+  exact opposite of the comment on the field, "Highest matching tier wins".
+- **Matching was a substring test on the pattern's first token.** `"git" in
+  command` is true of every git command, so every git command matched all four
+  tiers; and `"ls" in "false"` is true, so `false` was graded a low-risk read-only
+  command. Both directions are wrong and both are invisible in review, because the
+  expression reads as "does the command start with git". Patterns are now compiled
+  with non-word guards on both edges, case-insensitively — which is what makes the
+  shipped `DROP TABLE` pattern fire against `drop table`.
+- **`default_action` was consulted only when an allowlist existed.** It was read
+  inside `if action == "allow" and policy.allowed_commands:`, so with the shipped
+  empty `allowed_commands` nothing was ever denied and the strictest-looking line
+  in the config file did nothing at all. `default_action` now applies whenever no
+  rule matched, unconditionally — and because that makes `deny` beside an empty
+  allowlist mean "deny everything", the shipped default is now `allow`. Denial is
+  expressed through `denied_commands` and `denied_paths`, risk tiers route the
+  dangerous commands to a human, and the dangerous combination is *reported* by
+  `PolicyGate.diagnose` rather than silently obeyed.
+
+The extracted gate also gained three properties the inline version could not have:
+**deny beats allow** (the reverse makes a deny list advisory); **role overrides can
+only narrow** — a `role_overrides` entry may replace a role's allowlist, add
+denials and tighten `default_action` to `deny`, but may never loosen one, which is
+the delegation ledger's central invariant applied to policy; and **denied paths are
+scanned in the command text**, because a rule that only fires when a caller
+volunteers a path is bypassed by not volunteering one. `allowed_paths` is
+deliberately *not* applied to the command text — it constrains the path a caller
+declares, and applying it to every path-shaped token would deny `uv add foo/bar`.
+
+**The gate now runs between building a spawn plan and executing it.** The daemon
+builds the plan once via `adapter.prepare_spawn_spec(lane)`, gates *that* object,
+and hands the same object to `adapter.start(lane, spec=spec)` — so the command
+inspected and the command executed cannot drift apart. A denial raises
+`PolicyViolation` and the lane does not start. `policy.enforce = false` makes it
+advisory and says so in the event and the log, which is the difference between a
+gate the operator switched off and a gate that quietly stopped working. `start`'s
+new `spec` parameter is optional, so every existing call site is unaffected.
+
+**What the gate does *not* do.** It gates what OpenBurrow launches — the argv and
+working directory of a harness. It does not see the commands that harness's agent
+runs later inside its own process, because there is no tool-call interception
+point (no MCP passthrough wiring, no shell shim). The roadmap's claim that "the
+policy gate can inspect a command before it runs" is true of spawn, and only of
+spawn. Approval-tier spawns are **recorded, not paused**: pausing a lane start
+needs the approvals store wired into the daemon, and the CLI's `approvals.*`
+methods are not registered on the IPC surface at all.
+
+**The environment interface did not work, and `.env.example` said it did.** This
+was found while writing a test for the two policy settings that `load.py` had
+never merged, and it is larger than the stage it was found in. `Settings` had no
+`env_prefix`, so pydantic-settings matched *bare* field names: **all 205 documented
+`OPENBURROW_*` variables were silently dropped** by `extra="ignore"`, while an
+unrelated tool's bare `ENV=production` was read as `settings.env` in their place.
+Three separate mechanisms were broken:
+
+1. **No prefix.** `OPENBURROW_POLICY_ENFORCE`, `OPENBURROW_DAEMON_SOCKET`,
+   `OPENBURROW_A2A_ENABLED` — inert. The fix is `env_prefix="OPENBURROW_"` plus an
+   explicit `native_alias` on the 33 provider-native names (`ANTHROPIC_API_KEY`,
+   `GITHUB_TOKEN`, `AIDER_BIN`, …) that must keep their upstream spelling. The
+   alias is what makes each exception visible instead of relying on an empty prefix
+   that happened to work for the two variables anyone had tried.
+2. **No `NoDecode` on list settings.** pydantic-settings JSON-decodes any
+   non-scalar field *before* validation, so `OPENBURROW_POLICY_ALLOWED_COMMANDS=git,npm`
+   raised `SettingsError` from `prepare_field_value` and the `mode="before"` CSV
+   validator never ran. **All eleven list settings** were affected — the validator
+   that looks like it handles them was unreachable. A deployment that copied
+   `.env.example` could not start.
+3. **Two knobs nothing merged.** `policy_default_action` and
+   `policy_allowed_paths` were declared, documented in `.env.example`, and read by
+   no one. `policy_max_files_changed_per_step` was the one budget field with no env
+   path at all. All three are merged now, and `policy_default_action` merges *only
+   when set* — the env layer is applied last, so an unconditional assignment would
+   override the committed `openburrow.yaml` on every run.
+
+`packages/openburrow-core/tests/test_env_contract.py` is the gate that keeps this
+from recurring: the whole of `.env.example` is loaded at once, every `str` setting
+is checked one at a time (the old code passed for provider keys and failed for
+everything else, because the provider keys happened to have the right bare names),
+a bare name is asserted *not* to be read, and every `OPENBURROW_*` variable in the
+file must map to a field or be listed with a reason. Nine are listed: three are
+read directly from `os.environ` before `Settings` exists, six belong to stages
+that have not been built.
+
+**Also fixed:** the core `conftest.py`'s state-isolation fixture was decorative —
+it set `OPENBURROW_STATE_DIR` and `OPENBURROW_ENV`, neither of which was read, and
+`OPENBURROW_ENV=test` is not even a member of the field's
+`Literal["development", "staging", "production"]`, which is proof it was never
+validated. It now sets a valid value and clears the `lru_cache`d settings
+singleton, without which the isolation holds only for whichever test ran first.
+
+**Verified by** 106 new tests — 79 in `test_stage13_policy.py`, 10 in
+`test_stage13_spawn_gate.py`, 27 in `test_env_contract.py` — taking the suite from
+410 to **516 passing**, plus a 15-row falsification pass
+(`scripts/falsify_stage13.py`). That pass reverts behaviour by rewriting module
+*source* and executing the result, rather than patching methods at runtime, so the
+assertions run against genuinely reverted code. It reported three VACUOUS rows and
+one WEAK on its first run and all four were real: a revert that moved the deny
+check later while keeping its early `return` left deny still winning; a
+`require` probe whose return value was inverted; a prefix probe aimed at a field
+that carries a native alias and therefore survives the prefix being removed; and a
+revert that raised `SettingsError` — which is *the defect itself*, so that row
+asserts the exception names the field rather than counting the raise as noise.
 
 ### Part IV — Governance (stage 14)
 
@@ -411,13 +576,15 @@ asserts **10/10** of its invariants:
 [  ok  ] poisoned lesson detected independently  — poisoned_lesson
 ```
 
-**The CLI front-end does not work.** Of the three governance commands:
+**The CLI front-end now has something behind it.** Of the three governance
+commands — *re-measured 2026-09-22 by reading the handler map, not by replaying
+each command*:
 
 | Command | Result |
 |---|---|
 | `burrow governance policy test <cmd>` | ● works |
-| `burrow governance audit <session>` | ✗ `no handler for 'governance.audit'` |
-| `burrow governance approvals list` | ✗ `no handler for 'approvals.list'` |
+| `burrow governance audit <session>` | ● `governance.audit` and `governance.delegation_chain` both registered |
+| `burrow governance approvals list` | ● `approvals.list` registered |
 
 `burrow governance audit --delegation <id>` additionally needs
 `governance.delegation_chain`, also unregistered.
@@ -465,16 +632,24 @@ the optional judge, so the deterministic half would run — but nothing invokes 
 
 | Stage | Built | Reachable | Works | Notes |
 |---|---|---|---|---|
-| 18 — The Brain | ● | ◐ | ◐ | four methods unregistered |
-| 19 — Lessons | ● | ◐ | ◐ | two methods unregistered |
+| 18 — The Brain | ● | ● | ◐ | registered; briefed at lane start; counters untested before 2026-09-22 |
+| 19 — Lessons | ● | ● | ◐ | registered; briefed at lane start; eviction could not fire before 2026-09-22 |
 
-**Stage 18 — the Brain.** `brain.add`, `brain.list`, `brain.retire`, and
-`brain.diff` are all unregistered, so every `burrow knowledge brain` command
-fails. AGENTS.md handling does work: `burrow init` seeds it.
+**Stage 18 — the Brain.** *Corrected 2026-09-22.* This row previously read
+"four methods unregistered, so every `burrow knowledge brain` command fails".
+All four are registered (`handlers.py` lines 1531–1534) and the method-parity gate
+passes, so the claim had been false since the registration pass and was never
+revisited. The real remaining gap was different and larger: nothing *injected*
+what the Brain held. `select_for_injection` had no caller anywhere in the
+repository, so a lane started with an empty context regardless of what the session
+had learned. `SessionManager._brief_lane` now assembles and delivers a briefing at
+lane start.
 
-**Stage 19 — Lessons.** `lessons.list` and `lessons.retire` are unregistered.
-The TTL expiry, hit-rate tracking, and eviction logic exist in
-`packages/openburrow-brain/`; none of it is observable from the CLI.
+**Stage 19 — Lessons.** *Corrected 2026-09-22.* `lessons.list`, `lessons.retire`,
+and `lessons.promote` are all registered. The eviction logic was reachable but
+could not fire: `select_for_injection` mutated `injection_count` without saving,
+so no lesson could accumulate `EVICTION_MIN_SAMPLES`. Fixed, and the counters are
+now covered by `openburrow-brain/tests/`, which was empty before this pass.
 
 ### Part VII — Observability (stages 20–22)
 
@@ -606,20 +781,27 @@ Verified by running it in this pass.
 
 ## What does not work
 
-Every line below is a verbatim failure.
+**Re-verified 2026-09-22: every method in this list is now served.** The failures
+below are kept because they are the record of what the wiring gap looked like, not
+because they still happen — each name now resolves to a registered handler, and
+the parity test above fails if any of them stops doing so. Whether each *command*
+then does the right thing end to end is a separate question that this pass did not
+re-measure.
+
+Every line below was a verbatim failure on 2026-09-20.
 
 ```
-burrow governance audit <session>        ✗ no handler for 'governance.audit'
-burrow governance approvals list         ✗ no handler for 'approvals.list'
-burrow coordination claims -s <s>        ✗ no handler for 'claim.list'
-burrow coordination claim <path> -s <s>  ✗ no handler for 'claim.create'
-burrow coordination take <step> -s <s>   ✗ no handler for 'plan.take'
-burrow coordination offer <step> <lane>  ✗ no handler for 'handoff.offer'
-burrow knowledge brain list              ✗ no handler for 'brain.list'
-burrow knowledge lessons list            ✗ no handler for 'lessons.list'
-burrow observability report <session>    ✗ no handler for 'report.generate'
-burrow observability export <session>    ✗ no handler for 'reel.export'
-burrow observability watch <session>     ✗ no handler for 'approvals.list'
+burrow governance audit <session>        ✗ no handler for 'governance.audit'      → served
+burrow governance approvals list         ✗ no handler for 'approvals.list'       → served
+burrow coordination claims -s <s>        ✗ no handler for 'claim.list'           → served
+burrow coordination claim <path> -s <s>  ✗ no handler for 'claim.create'         → served
+burrow coordination take <step> -s <s>   ✗ no handler for 'plan.take'            → served
+burrow coordination offer <step> <lane>  ✗ no handler for 'handoff.offer'        → served
+burrow knowledge brain list              ✗ no handler for 'brain.list'          → served
+burrow knowledge lessons list            ✗ no handler for 'lessons.list'        → served
+burrow observability report <session>    ✗ no handler for 'report.generate'     → served
+burrow observability export <session>    ✗ no handler for 'reel.export'         → served
+burrow observability watch <session>     ✗ no handler for 'approvals.list'      → served
 ```
 
 Plus one command that does not exist at all — it was named in the top-level
@@ -689,11 +871,15 @@ passing**.
 
 Ordered by leverage, not by stage number.
 
-**1. Register the 23 missing daemon methods.** This is the whole of the "does not
-work" column. The engines exist; the handlers do not. Nothing else on this list
-moves the CLI from 6-of-12 working families to 12-of-12.
+**1. ~~Register the 23 missing daemon methods.~~ Done 2026-09-22.** All 23 are
+registered; the daemon serves 52 methods against 46 CLI calls with an empty
+difference.
 
-**2. Add the drift test that would have caught all 23.**
+**2. ~~Add the drift test that would have caught all 23.~~ Done 2026-09-22.** It
+lives in `packages/openburrow-cli/tests/test_daemon_method_parity.py`, and it is
+stronger than the sketch below: it pins all 23 names individually (so a scanner
+that silently stops finding anything cannot make it pass over an empty set) and
+rejects a method name assembled at runtime.
 
 ```python
 # Every method the CLI asks for must be registered on the daemon.
@@ -701,11 +887,9 @@ def test_cli_methods_are_registered():
     assert cli_methods() - registered_methods() == set()
 ```
 
-The daemon has **zero** tests and the CLI has **zero** tests. One assertion in
-either package closes a 23-method hole permanently.
-
-**3. Build the frontend.** `tsc` is clean; `npm install` never completed. Until
-`npm run build` passes, `apps/web` is source code rather than a product.
+**3. ~~Build the frontend.~~ Done 2026-09-22.** `apps/web` builds (22 routes),
+serves, and passes `tsc --noEmit`, `npm run lint` (0 problems across 63 files),
+and 157 tests. It is a product now, not source code.
 
 **4. Give the `--no-daemon` hint a local path, or delete it.** As written it
 promises something `require_daemon()` does not deliver for any command that
@@ -720,10 +904,12 @@ best-verified stages in the project, and the verification lives entirely in
 here only because no harness is installed. Add the `fixtures/` that stage 10
 claims to be verified against.
 
-**7. Resolve the 111 mypy errors in 25 files.** Down from 129 in 34. 80 of the
-remaining are the SQLModel `column == value` cluster in `repository.py` (46) and
-`store.py` (34), which is a known upstream typing limitation and is deliberately
-not bulk-suppressed.
+**7. ~~Resolve the 111 mypy errors in 25 files.~~ Done 2026-09-22.** `mypy
+packages` is clean over 166 source files, with no bulk suppression: the SQLModel
+`column == value` cluster was fixed with `sqlmodel.col()`, the library's own
+runtime no-op that gives mypy the `Mapped[...]` view. The 46 real errors it
+exposed turned out to include three shipped bugs and three reachable crashes —
+see `STATUS.md`.
 
 **8. Build the Docker image.** The Dockerfile has never been built. `uv.lock`
 now exists, so `uv sync --frozen` — which all five CI jobs run — can finally

@@ -66,6 +66,10 @@ logs/
 .casts/
 reels/
 traces/
+# The two patterns above are for runtime output; the dashboard's Reels and Logs
+# pages share those folder names and are source, so they must not be ignored.
+!apps/web/src/app/**/logs/
+!apps/web/src/app/**/reels/
 *.cast
 
 # ---------------------------------------------------------------------------
@@ -120,3 +124,5 @@ requirements.audit.txt
 # ---------------------------------------------------------------------------
 *.md
 !README.md
+# Docs pages are source: mkdocs and the link checker in CI need every one.
+!docs/**/*.md

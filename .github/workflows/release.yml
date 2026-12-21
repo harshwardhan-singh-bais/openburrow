@@ -27,7 +27,7 @@ jobs:
           enable-cache: true
       - name: build wheels and sdists
         run: uv build --all --out-dir dist/python
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-${{ matrix.os }}
           path: dist/python/*
@@ -54,7 +54,7 @@ jobs:
           else
             cp packaging/cargo/target/release/burrow "dist/cargo/${{ runner.os }}-${{ runner.arch }}/burrow"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cargo-${{ matrix.os }}
           path: dist/cargo/**
@@ -72,7 +72,7 @@ jobs:
         run: |
           mkdir -p dist/npm
           npm pack packaging/npm --pack-destination dist/npm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-package
           path: dist/npm/*.tgz

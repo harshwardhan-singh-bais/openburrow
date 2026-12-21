@@ -1,15 +1,16 @@
+
 {
   "name": "openburrow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenBurrow: your coding agents in one group chat. `npx openburrow` runs the burrow CLI and the local dashboard.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/openburrow/openburrow.git"
+    "url": "https://github.com/harshwardhan-singh-bais/openburrow.git"
   },
-  "homepage": "https://github.com/openburrow/openburrow",
+  "homepage": "https://github.com/harshwardhan-singh-bais/openburrow#readme",
   "bugs": {
-    "url": "https://github.com/openburrow/openburrow/issues"
+    "url": "https://github.com/harshwardhan-singh-bais/openburrow/issues"
   },
   "bin": {
     "burrow": "bin/burrow.js"

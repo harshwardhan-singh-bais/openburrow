@@ -108,6 +108,30 @@ having a config, so it is not reported as one.
 `burrow doctor --fix` creates missing directories. `--network` additionally
 probes provider endpoints.
 
+## Many agents at once
+
+```bash
+burrow up claude-code opencode codex          # dashboard + one split pane per agent
+burrow up claude-code opencode --worktree     # each agent in its own git worktree
+burrow open claude-code --group frontend      # one agent, in the "frontend" group
+burrow chat fan "build snake in html/css"     # every agent attempts it separately
+burrow chat fan "fix the bug" --to frontend   # only that group
+burrow mcp install cursor                     # an IDE's agent joins the room too
+```
+
+`burrow up` uses Windows Terminal (`wt`) on Windows and `tmux` elsewhere. The
+left pane is `burrow tui`. Its bottom line talks to the room: plain text is
+chat, and `/fan`, `/task`, `/stop`, `/resume`, `/kick` and `/help` are commands.
+The dashboard's Chat page takes `/fan [@who…] task` too.
+
+Who a message reaches: `@all` reaches everyone; `@name` reaches that agent;
+`@group` reaches every member. Every agent is in a group named after its
+harness (`@opencode`), plus any `--group` it was opened with. An exact agent
+name beats a group of the same name, so `@claude-code` is still one agent.
+
+Fan-out works best with `--worktree`. Without it, every agent edits the same
+folder.
+
 ## The CLI in full
 
 `burrow --help` lists fifteen command groups. The groups are load-bearing: the
@@ -428,6 +452,11 @@ npm run dev          # http://localhost:3000
 | `/reels`, `/reels/[id]` | exported reel bundles and the replay viewer |
 | `/relay` | relay dashboard |
 | `/system` | daemon and environment status |
+
+The repo picker in the top bar says which repo's daemon you are looking at.
+By default it follows the newest running daemon, or, with none running, the
+repo whose room changed last. Pick one to pin it, which
+writes `~/.openburrow/web-repo.json`. `OPENBURROW_REPO_ROOT` overrides both.
 
 Fifteen API routes under `/api/*` bridge to the daemon. The daemon does **not**
 speak HTTP — its control plane is newline-delimited JSON-RPC over a Unix socket
